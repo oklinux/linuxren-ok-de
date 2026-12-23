@@ -1,0 +1,59 @@
+project('ok-de-html', 'c',
+        version: '0.2.0',
+        license: 'GPL-3.0-or-later',
+        default_options: ['c_std=gnu11', 'warning_level=2'])
+
+cc = meson.get_compiler('c')
+x11_dep = cc.find_library('X11', required: true)
+xrandr_dep = cc.find_library('Xrandr', required: true)
+pthread_dep = dependency('threads')
+dl_dep = cc.find_library('dl', required: true)
+util_dep = cc.find_library('util', required: false)
+inc = include_directories('.')
+
+okde_compat = static_library('okde_compat',
+  ['common/okde_glib.c', 'common/okde_json.c'],
+  dependencies: [pthread_dep],
+  install: false)
+okde_compat_dep = declare_dependency(link_with: okde_compat)
+
+executable('ok-de-backendd', 'backendd/main.c',
+  include_directories: inc,
+  dependencies: [okde_compat_dep, pthread_dep, util_dep],
+  install: true,
+  install_dir: get_option('bindir'))
+
+executable('ok-de-wmhelper', 'wmhelper/main.c',
+  include_directories: inc,
+  dependencies: [okde_compat_dep, x11_dep, xrandr_dep],
+  install: true,
+  install_dir: get_option('bindir'))
+
+executable('ok-de-shell', 'shell/main.c',
+  include_directories: inc,
+  dependencies: [okde_compat_dep, pthread_dep, dl_dep],
+  install: true,
+  install_dir: get_option('bindir'))
+
+executable('ok-de-wm', 'x11/wm.c',
+  include_directories: inc,
+  dependencies: [x11_dep],
+  install: true,
+  install_dir: get_option('bindir'))
+
+executable('ok-de-settingsd', 'x11/settingsd.c',
+  include_directories: inc,
+  dependencies: [x11_dep],
+  install: true,
+  install_dir: get_option('bindir'))
+
+executable('ok-de-session', 'x11/session.c',
+  include_directories: inc,
+  install: true,
+  install_dir: get_option('bindir'))
+
+install_data('scripts/ok-de-shell-session',
+  install_dir: get_option('bindir'),
+  install_mode: 'rwxr-xr-x')
+
+install_subdir('ui', install_dir: get_option('datadir') / 'ok-de')

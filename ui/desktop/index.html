@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de Desktop</title>
+<link rel="stylesheet" href="../common/okde.css">
+<style>
+  html, body {
+    background: #0161cf;
+    overflow: hidden;
+  }
+  #desktop {
+    position: absolute;
+    inset: 0;
+    background:
+      radial-gradient(ellipse 80% 55% at 24% 18%, rgba(191, 216, 236, 0.50) 0%, rgba(82, 149, 223, 0.18) 34%, rgba(1, 97, 207, 0) 68%),
+      radial-gradient(ellipse 90% 60% at 76% 82%, rgba(51, 127, 211, 0.85) 0%, rgba(1, 97, 207, 0) 68%),
+      linear-gradient(160deg, #0d6fd9 0%, #0161cf 38%, #0b55b4 72%, #014a9f 100%);
+  }
+  html[data-theme="classic-blue"] #desktop {
+    background:
+      radial-gradient(ellipse 80% 55% at 22% 16%, rgba(214, 236, 246, 0.48) 0%, rgba(88, 160, 196, 0.16) 36%, rgba(11, 95, 165, 0) 68%),
+      radial-gradient(ellipse 90% 60% at 78% 84%, rgba(62, 149, 177, 0.72) 0%, rgba(11, 95, 165, 0) 68%),
+      linear-gradient(160deg, #16749b 0%, #0b5fa5 40%, #0a5188 74%, #08446f 100%);
+  }
+  #desktop::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background:
+      radial-gradient(circle at 12% 12%, rgba(255,255,255,0.20) 0 1px, transparent 1px 100%),
+      radial-gradient(circle at 88% 30%, rgba(255,255,255,0.12) 0 1px, transparent 1px 100%);
+    background-size: 180px 160px, 220px 200px;
+    opacity: .55;
+    pointer-events: none;
+  }
+  .wave {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 58%;
+    width: 100%;
+    pointer-events: none;
+    opacity: .85;
+  }
+  .brand {
+    position: absolute;
+    right: 34px;
+    bottom: 54px;
+    color: rgba(230, 241, 255, 0.46);
+    text-align: right;
+    pointer-events: none;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.20);
+    line-height: 1.15;
+  }
+  .brand .b1 { font-size: 34px; font-weight: bold; letter-spacing: 1px; }
+  .brand .b2 { font-size: 12px; letter-spacing: 2px; margin-top: 4px; opacity: .85; }
+  #icons {
+    position: absolute;
+    top: 22px;
+    transition: top .12s ease;
+    left: 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    align-items: center;
+    width: 92px;
+  }
+  .desk-icon {
+    width: 86px;
+    padding: 5px 3px 4px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    color: #fff;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.75);
+    font-size: 12px;
+    text-align: center;
+  }
+  .desk-icon svg { width: var(--desk-icon-size, 48px); height: var(--desk-icon-size, 48px); filter: drop-shadow(0 2px 2px rgba(0,0,0,.25)); pointer-events: none; }
+  .desk-icon span { padding: 1px 3px; max-width: 84px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .desk-icon:hover { border-color: rgba(191, 216, 236, 0.55); background: rgba(82, 149, 223, 0.25); }
+  .desk-icon.selected { border-color: #bfd8ec; background: rgba(1, 72, 160, 0.45); }
+  #desktop-hint {
+    position: absolute;
+    right: 16px;
+    top: 14px;
+    color: rgba(255,255,255,0.72);
+    font-size: 12px;
+    background: rgba(1, 49, 110, 0.28);
+    padding: 4px 9px;
+    border: 1px solid rgba(191,216,236,0.25);
+    border-radius: 2px;
+  }
+</style>
+</head>
+<body>
+<div id="desktop">
+  <svg class="wave" viewBox="0 0 1200 500" preserveAspectRatio="none" aria-hidden="true">
+    <path d="M0 270 C 150 190, 280 330, 430 260 C 590 180, 700 320, 860 250 C 1000 190, 1120 250, 1200 210 L1200 500 L0 500 Z" fill="#2b7bd6" opacity=".42"/>
+    <path d="M0 340 C 180 260, 330 395, 510 320 C 680 250, 810 390, 980 315 C 1080 270, 1150 300, 1200 285 L1200 500 L0 500 Z" fill="#0a4d9f" opacity=".48"/>
+    <path d="M0 400 C 220 330, 360 450, 590 390 C 800 335, 960 440, 1200 370 L1200 500 L0 500 Z" fill="#063f85" opacity=".42"/>
+  </svg>
+  <div id="icons">
+    <div class="desk-icon" data-kind="files" data-title="我的电脑"></div>
+    <div class="desk-icon" data-kind="settings" data-title="控制中心"></div>
+    <div class="desk-icon" data-kind="terminal" data-title="终端"></div>
+    <div class="desk-icon" data-kind="launcher" data-title="启动器"></div>
+  </div>
+  <div class="brand"><div class="b1">ok-de</div><div class="b2">CLASSIC DESKTOP</div></div>
+  <div id="desktop-hint">经典蓝 · HTML/CSS/JS</div>
+</div>
+<script src="../common/okde.js"></script>
+<script src="desktop.js"></script>
+</body>
+</html>

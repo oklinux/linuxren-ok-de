@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de Terminal</title>
+<link rel="stylesheet" href="../common/okde.css">
+<style>
+  #screen {
+    flex: 1 1 auto;
+    margin: 0;
+    padding: 6px 8px;
+    background: #101216;
+    color: #d9e2d0;
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.35;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+    outline: none;
+    user-select: text;
+    -webkit-user-select: text;
+    cursor: text;
+  }
+  #screen::selection { background: #3f6b9a; color: #fff; }
+  .term-hint { font-size: 11px; color: #555; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title">终端 — ok-de</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body">
+    <pre id="screen" tabindex="0" aria-label="终端输出"></pre>
+    <div class="statusbar" id="status">正在打开终端...</div>
+  </div>
+</div>
+<script src="../common/okde.js"></script>
+<script src="terminal.js"></script>
+</body>
+</html>

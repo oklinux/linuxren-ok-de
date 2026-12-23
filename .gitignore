@@ -1,0 +1,8 @@
+/build*/
+/build-*/
+/tests/
+*.o
+*.so
+*.hmac
+*.pyc
+__pycache__/

@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de Files</title>
+<link rel="stylesheet" href="../common/okde.css">
+<style>
+  #new-folder-row { display: none; align-items: center; gap: 5px; padding: 5px; background: #f0eee7; border: 1px solid #c2bfb6; }
+  #new-folder-row input { flex: 1 1 auto; border: 1px solid #8d8a82; padding: 4px 6px; user-select: text; -webkit-user-select: text; }
+  #path-input { user-select: text; -webkit-user-select: text; }
+  .empty-tip { padding: 24px; color: #777; text-align: center; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title">文件管理器 — ok-de</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body">
+    <div class="toolbar">
+      <button class="bevel-btn" id="back" title="后退">后退</button>
+      <button class="bevel-btn" id="up" title="上级目录">上级</button>
+      <button class="bevel-btn" id="home" title="主目录">主目录</button>
+      <button class="bevel-btn" id="refresh" title="刷新">刷新</button>
+      <input type="text" id="path-input" placeholder="/home/..." spellcheck="false">
+      <button class="bevel-btn" id="go" title="转到">转到</button>
+    </div>
+    <div class="toolbar">
+      <button class="bevel-btn" id="new-folder">新建文件夹</button>
+      <button class="bevel-btn" id="trash-btn">移到回收站</button>
+      <label style="display:flex;align-items:center;gap:4px;margin-left:6px;"><input type="checkbox" id="show-hidden">显示隐藏文件</label>
+      <span style="flex:1 1 auto;"></span>
+      <button class="bevel-btn" id="open-btn">打开</button>
+    </div>
+    <div id="new-folder-row">
+      <span>文件夹名称：</span>
+      <input type="text" id="new-folder-name" placeholder="新建文件夹" spellcheck="false">
+      <button class="bevel-btn" id="new-folder-ok">创建</button>
+      <button class="bevel-btn" id="new-folder-cancel">取消</button>
+    </div>
+    <div class="list-pane">
+      <table class="file-table">
+        <thead><tr><th style="width:48%;">名称</th><th style="width:16%;">大小</th><th style="width:36%;">修改时间</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <div class="statusbar" id="status">就绪</div>
+  </div>
+</div>
+<script src="../common/okde.js"></script>
+<script src="files.js"></script>
+</body>
+</html>

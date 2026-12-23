@@ -1,0 +1,1578 @@
+/*
+ * ok-de-backendd: common C backend exposing Unix-socket JSON-RPC + events.
+ * No HTTP, no Python runtime, no GTK.
+ */
+#define _GNU_SOURCE
+#include "../common/okde_glib.h"
+#include "../common/okde_json.h"
+#include <pty.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <pty.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "../common/okde_rpc.h"
+
+static volatile sig_atomic_t g_running = 1;
+
+static void on_signal(int sig)
+{
+    (void)sig;
+    g_running = 0;
+}
+
+static char *g_socket_path = NULL;
+static char *g_wm_socket_path = NULL;
+static char *g_ui_dir = NULL;
+
+/* ------------------------------------------------------------------ */
+/* Connected clients and event broadcast                              */
+/* ------------------------------------------------------------------ */
+
+struct client {
+    int fd;
+    pthread_mutex_t wlock;
+    struct client *next;
+};
+
+static struct client *g_clients = NULL;
+static pthread_mutex_t g_clients_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void broadcast_event(const char *event, json_object *params)
+{
+    json_object *ev = json_object_new_object();
+    json_object_object_add(ev, "event", json_object_new_string(event));
+    json_object_object_add(ev, "params", params ? params : json_object_new_object());
+    const char *text = json_object_to_json_string_ext(ev, JSON_C_TO_STRING_PLAIN);
+    size_t len = strlen(text);
+
+    pthread_mutex_lock(&g_clients_mu);
+    for (struct client *c = g_clients; c; c = c->next) {
+        pthread_mutex_lock(&c->wlock);
+        okde_write_frame(c->fd, text, len);
+        pthread_mutex_unlock(&c->wlock);
+    }
+    pthread_mutex_unlock(&g_clients_mu);
+    json_object_put(ev);
+}
+
+/* ------------------------------------------------------------------ */
+/* Small helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+static const char *param_str(json_object *p, const char *key)
+{
+    json_object *v = NULL;
+    if (!p || !json_object_object_get_ex(p, key, &v) || !v) return NULL;
+    if (!json_object_is_type(v, json_type_string)) return NULL;
+    return json_object_get_string(v);
+}
+
+static int param_int(json_object *p, const char *key, int fallback)
+{
+    json_object *v = NULL;
+    if (!p || !json_object_object_get_ex(p, key, &v) || !v) return fallback;
+    return json_object_get_int(v);
+}
+
+static gboolean param_bool(json_object *p, const char *key, gboolean fallback)
+{
+    json_object *v = NULL;
+    if (!p || !json_object_object_get_ex(p, key, &v) || !v) return fallback;
+    return json_object_get_boolean(v);
+}
+
+static void set_error(char **code, char **msg, const char *c, const char *m)
+{
+    if (code) *code = g_strdup(c);
+    if (msg) *msg = g_strdup(m);
+}
+
+/* ------------------------------------------------------------------ */
+/* wmhelper RPC client                                                */
+/* ------------------------------------------------------------------ */
+
+static json_object *wm_call(const char *method, json_object *params,
+                            char **err_code, char **err_msg)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        set_error(err_code, err_msg, "WM_UNAVAILABLE", strerror(errno));
+        return NULL;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, g_wm_socket_path, sizeof(addr.sun_path) - 1);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        set_error(err_code, err_msg, "WM_UNAVAILABLE", strerror(errno));
+        close(fd);
+        return NULL;
+    }
+
+    json_object *req = json_object_new_object();
+    json_object_object_add(req, "id", json_object_new_int(1));
+    json_object_object_add(req, "method", json_object_new_string(method));
+    json_object_object_add(req, "params", params ? json_object_get(params) : json_object_new_object());
+    const char *text = json_object_to_json_string_ext(req, JSON_C_TO_STRING_PLAIN);
+    int w = okde_write_frame(fd, text, strlen(text));
+    json_object_put(req);
+    if (w != 0) {
+        set_error(err_code, err_msg, "WM_IO", "failed to write wmhelper request");
+        close(fd);
+        return NULL;
+    }
+
+    char *frame = NULL;
+    size_t len = 0;
+    if (okde_read_frame(fd, &frame, &len) != 0) {
+        set_error(err_code, err_msg, "WM_IO", "failed to read wmhelper response");
+        close(fd);
+        return NULL;
+    }
+    close(fd);
+    json_object *resp = json_tokener_parse(frame);
+    free(frame);
+    if (!resp || !json_object_is_type(resp, json_type_object)) {
+        if (resp) json_object_put(resp);
+        set_error(err_code, err_msg, "WM_PROTOCOL", "invalid wmhelper response");
+        return NULL;
+    }
+    json_object *errobj = NULL;
+    if (json_object_object_get_ex(resp, "error", &errobj) && errobj) {
+        json_object *c = NULL, *m = NULL;
+        json_object_object_get_ex(errobj, "code", &c);
+        json_object_object_get_ex(errobj, "message", &m);
+        set_error(err_code, err_msg,
+                  c ? json_object_get_string(c) : "WM_ERROR",
+                  m ? json_object_get_string(m) : "wmhelper error");
+        json_object_put(resp);
+        return NULL;
+    }
+    json_object *result = NULL;
+    if (json_object_object_get_ex(resp, "result", &result) && result)
+        result = json_object_get(result);
+    else
+        result = json_object_new_object();
+    json_object_put(resp);
+    return result;
+}
+
+/* ------------------------------------------------------------------ */
+/* Settings                                                           */
+/* ------------------------------------------------------------------ */
+
+static char *settings_path(void)
+{
+    return g_build_filename(g_get_user_config_dir(), "ok-de", "settings.json", NULL);
+}
+
+static json_object *settings_defaults(void)
+{
+    json_object *o = json_object_new_object();
+    json_object_object_add(o, "theme", json_object_new_string("redflag-classic"));
+    json_object_object_add(o, "wallpaper", json_object_new_string(""));
+    json_object *panel = json_object_new_object();
+    json_object_object_add(panel, "height", json_object_new_int(34));
+    json_object_object_add(panel, "position", json_object_new_string("bottom"));
+    json_object_object_add(o, "panel", panel);
+    json_object *desktop = json_object_new_object();
+    json_object_object_add(desktop, "iconSize", json_object_new_int(56));
+    json_object_object_add(desktop, "showIcons", json_object_new_boolean(TRUE));
+    json_object_object_add(desktop, "iconPositions", json_object_new_object());
+    json_object_object_add(o, "desktop", desktop);
+    return o;
+}
+
+static void merge_json(json_object *dst, json_object *src)
+{
+    if (!dst || !src || !json_object_is_type(src, json_type_object)) return;
+    size_t n = json_object_object_length(src);
+    for (size_t i = 0; i < n; i++) {
+        json_object *val = NULL;
+        const char *key = json_object_object_get_at(src, i, &val);
+        if (!key) continue;
+        json_object *old = NULL;
+        if (json_object_is_type(val, json_type_object) &&
+            json_object_object_get_ex(dst, key, &old) && old &&
+            json_object_is_type(old, json_type_object)) {
+            merge_json(old, val);
+        } else {
+            json_object_object_add(dst, key, json_object_get(val));
+        }
+    }
+}
+
+static json_object *load_settings(void)
+{
+    json_object *o = settings_defaults();
+    char *path = settings_path();
+    char *contents = NULL;
+    if (g_file_get_contents(path, &contents, NULL, NULL)) {
+        json_object *disk = json_tokener_parse(contents);
+        if (disk && json_object_is_type(disk, json_type_object))
+            merge_json(o, disk);
+        if (disk) json_object_put(disk);
+        g_free(contents);
+    }
+    g_free(path);
+    return o;
+}
+
+static gboolean save_settings(json_object *o)
+{
+    char *path = settings_path();
+    char *dir = g_path_get_dirname(path);
+    g_mkdir_with_parents(dir, 0700);
+    g_free(dir);
+    const char *text = json_object_to_json_string_ext(o, JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_SPACED);
+    gboolean ok = (g_file_set_contents(path, text, -1, NULL) != FALSE);
+    if (ok) g_chmod(path, 0600);
+    g_free(path);
+    return ok;
+}
+
+static gboolean setting_value_valid(const char *key, json_object *value,
+                                    char **err_code, char **err_msg)
+{
+    if (!key || !value) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "key and value are required");
+        return FALSE;
+    }
+    if (strcmp(key, "theme") == 0) {
+        if (!json_object_is_type(value, json_type_string)) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "theme must be a string");
+            return FALSE;
+        }
+        const char *v = json_object_get_string(value);
+        if (strcmp(v, "redflag-classic") != 0 && strcmp(v, "classic-blue") != 0) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "unknown theme");
+            return FALSE;
+        }
+        return TRUE;
+    }
+    if (strcmp(key, "wallpaper") == 0) {
+        if (!json_object_is_type(value, json_type_string)) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "wallpaper must be a string");
+            return FALSE;
+        }
+        const char *v = json_object_get_string(value);
+        if (strlen(v) > 4000) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "wallpaper path is too long");
+            return FALSE;
+        }
+        for (const unsigned char *p = (const unsigned char *)v; *p; p++) {
+            if (*p < 0x20 || *p == 0x7f) {
+                set_error(err_code, err_msg, "INVALID_PARAMS", "wallpaper path contains control characters");
+                return FALSE;
+            }
+        }
+        if (*v) {
+            if (v[0] != '/' || !g_file_test(v, G_FILE_TEST_IS_REGULAR)) {
+                set_error(err_code, err_msg, "INVALID_PARAMS", "wallpaper must be an existing absolute file path");
+                return FALSE;
+            }
+        }
+        return TRUE;
+    }
+    if (strcmp(key, "panel.height") == 0) {
+        if (!json_object_is_type(value, json_type_int)) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "panel.height must be an integer");
+            return FALSE;
+        }
+        int v = json_object_get_int(value);
+        if (v < 20 || v > 120) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "panel.height must be between 20 and 120");
+            return FALSE;
+        }
+        return TRUE;
+    }
+    if (strcmp(key, "panel.position") == 0) {
+        if (!json_object_is_type(value, json_type_string)) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "panel.position must be a string");
+            return FALSE;
+        }
+        const char *v = json_object_get_string(value);
+        if (strcmp(v, "top") != 0 && strcmp(v, "bottom") != 0) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "panel.position must be top or bottom");
+            return FALSE;
+        }
+        return TRUE;
+    }
+    if (strcmp(key, "desktop.iconSize") == 0) {
+        if (!json_object_is_type(value, json_type_int)) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "desktop.iconSize must be an integer");
+            return FALSE;
+        }
+        int v = json_object_get_int(value);
+        if (v < 24 || v > 128) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "desktop.iconSize must be between 24 and 128");
+            return FALSE;
+        }
+        return TRUE;
+    }
+    if (strcmp(key, "desktop.showIcons") == 0) {
+        if (!json_object_is_type(value, json_type_boolean)) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "desktop.showIcons must be a boolean");
+            return FALSE;
+        }
+        return TRUE;
+    }
+    set_error(err_code, err_msg, "INVALID_PARAMS", "unknown settings key");
+    return FALSE;
+}
+
+static json_object *settings_schema(void)
+{
+    json_object *arr = json_object_new_array();
+    struct {
+        const char *key, *type, *label;
+    } defs[] = {
+        {"theme", "string", "界面主题"},
+        {"wallpaper", "string", "壁纸路径"},
+        {"panel.height", "int", "任务栏高度"},
+        {"panel.position", "string", "任务栏位置"},
+        {"desktop.iconSize", "int", "桌面图标尺寸"},
+        {"desktop.showIcons", "bool", "显示桌面图标"}
+    };
+    json_object *defaults = settings_defaults();
+    for (size_t i = 0; i < G_N_ELEMENTS(defs); i++) {
+        json_object *item = json_object_new_object();
+        json_object_object_add(item, "key", json_object_new_string(defs[i].key));
+        json_object_object_add(item, "type", json_object_new_string(defs[i].type));
+        json_object_object_add(item, "label", json_object_new_string(defs[i].label));
+        char **parts = g_strsplit(defs[i].key, ".", -1);
+        json_object *cur = defaults;
+        for (int j = 0; parts[j]; j++) {
+            json_object *next = NULL;
+            if (json_object_object_get_ex(cur, parts[j], &next) && next) cur = next;
+            else { cur = NULL; break; }
+        }
+        if (cur) json_object_object_add(item, "default", json_object_get(cur));
+        g_strfreev(parts);
+        json_object_array_add(arr, item);
+    }
+    json_object_put(defaults);
+    return arr;
+}
+
+/* ------------------------------------------------------------------ */
+/* Desktop entries / apps                                             */
+/* ------------------------------------------------------------------ */
+
+struct desktop_entry {
+    char *id;
+    char *name;
+    char *exec;
+    char *icon;
+    char *comment;
+    char *categories;
+    char *path;
+    gboolean terminal;
+};
+
+static void desktop_entry_free(struct desktop_entry *e)
+{
+    if (!e) return;
+    g_free(e->id);
+    g_free(e->name);
+    g_free(e->exec);
+    g_free(e->icon);
+    g_free(e->comment);
+    g_free(e->categories);
+    g_free(e->path);
+    g_free(e);
+}
+
+static char *trim_dup(const char *s)
+{
+    while (*s == ' ' || *s == '\t') s++;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) len--;
+    return g_strndup(s, len);
+}
+
+static struct desktop_entry *load_desktop_entry(const char *path, const char *id)
+{
+    char *contents = NULL;
+    if (!g_file_get_contents(path, &contents, NULL, NULL)) return NULL;
+    GHashTable *kv = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    gboolean in_section = FALSE;
+    char **lines = g_strsplit(contents, "\n", -1);
+    for (int i = 0; lines[i]; i++) {
+        char *line = lines[i];
+        char *t = trim_dup(line);
+        if (*t == '#' || *t == '\0') { g_free(t); continue; }
+        if (*t == '[') {
+            in_section = (strcmp(t, "[Desktop Entry]") == 0);
+            g_free(t);
+            continue;
+        }
+        if (!in_section) { g_free(t); continue; }
+        char *eq = strchr(t, '=');
+        if (eq) {
+            *eq = '\0';
+            char *key = trim_dup(t);
+            char *val = trim_dup(eq + 1);
+            g_hash_table_replace(kv, key, val);
+        }
+        g_free(t);
+    }
+    g_strfreev(lines);
+    g_free(contents);
+
+    const char *hidden = g_hash_table_lookup(kv, "Hidden");
+    const char *nodisplay = g_hash_table_lookup(kv, "NoDisplay");
+    const char *type = g_hash_table_lookup(kv, "Type");
+    if ((hidden && g_ascii_strcasecmp(hidden, "true") == 0) ||
+        (nodisplay && g_ascii_strcasecmp(nodisplay, "true") == 0) ||
+        (type && strcmp(type, "Application") != 0)) {
+        g_hash_table_destroy(kv);
+        return NULL;
+    }
+    const char *name = g_hash_table_lookup(kv, "Name");
+    const char *exec = g_hash_table_lookup(kv, "Exec");
+    if (!name || !exec) {
+        g_hash_table_destroy(kv);
+        return NULL;
+    }
+    struct desktop_entry *e = g_new0(struct desktop_entry, 1);
+    e->id = g_strdup(id);
+    e->name = g_strdup(name);
+    e->exec = g_strdup(exec);
+    e->icon = g_strdup(g_hash_table_lookup(kv, "Icon") ? (const char *)g_hash_table_lookup(kv, "Icon") : "");
+    e->comment = g_strdup(g_hash_table_lookup(kv, "Comment") ? (const char *)g_hash_table_lookup(kv, "Comment") : "");
+    e->categories = g_strdup(g_hash_table_lookup(kv, "Categories") ? (const char *)g_hash_table_lookup(kv, "Categories") : "");
+    e->path = g_strdup(path);
+    e->terminal = (g_hash_table_lookup(kv, "Terminal") &&
+                   g_ascii_strcasecmp(g_hash_table_lookup(kv, "Terminal"), "true") == 0);
+    g_hash_table_destroy(kv);
+    return e;
+}
+
+static GPtrArray *scan_desktop_entries(void)
+{
+    GPtrArray *entries = g_ptr_array_new_with_free_func((GDestroyNotify)desktop_entry_free);
+    GHashTable *seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+
+    GPtrArray *dirs = g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_add(dirs, g_build_filename(g_get_user_data_dir(), "applications", NULL));
+    const char *const *sys = g_get_system_data_dirs();
+    for (int i = 0; sys && sys[i]; i++)
+        g_ptr_array_add(dirs, g_build_filename(sys[i], "applications", NULL));
+    g_ptr_array_add(dirs, g_strdup("/usr/share/applications"));
+
+    for (guint i = 0; i < dirs->len; i++) {
+        const char *dirpath = g_ptr_array_index(dirs, i);
+        GDir *d = g_dir_open(dirpath, 0, NULL);
+        if (!d) continue;
+        const char *name;
+        while ((name = g_dir_read_name(d)) != NULL) {
+            if (!g_str_has_suffix(name, ".desktop")) continue;
+            char *id = g_strndup(name, strlen(name) - strlen(".desktop"));
+            if (g_hash_table_contains(seen, id)) {
+                g_free(id);
+                continue;
+            }
+            char *path = g_build_filename(dirpath, name, NULL);
+            struct desktop_entry *e = load_desktop_entry(path, id);
+            if (e) {
+                g_hash_table_add(seen, g_strdup(id));
+                g_ptr_array_add(entries, e);
+            }
+            g_free(id);
+            g_free(path);
+        }
+        g_dir_close(d);
+    }
+    g_ptr_array_unref(dirs);
+    g_hash_table_destroy(seen);
+    return entries;
+}
+
+static gint desktop_entry_cmp(gconstpointer a, gconstpointer b)
+{
+    const struct desktop_entry *ea = *(const struct desktop_entry *const *)a;
+    const struct desktop_entry *eb = *(const struct desktop_entry *const *)b;
+    return g_utf8_collate(ea->name, eb->name);
+}
+
+static json_object *apps_list(void)
+{
+    GPtrArray *entries = scan_desktop_entries();
+    g_ptr_array_sort(entries, desktop_entry_cmp);
+    json_object *arr = json_object_new_array();
+    for (guint i = 0; i < entries->len; i++) {
+        struct desktop_entry *e = g_ptr_array_index(entries, i);
+        json_object *o = json_object_new_object();
+        json_object_object_add(o, "id", json_object_new_string(e->id));
+        json_object_object_add(o, "name", json_object_new_string(e->name));
+        json_object_object_add(o, "icon", json_object_new_string(e->icon));
+        json_object_object_add(o, "comment", json_object_new_string(e->comment));
+        json_object_object_add(o, "categories", json_object_new_string(e->categories));
+        json_object_object_add(o, "terminal", json_object_new_boolean(e->terminal));
+        json_object_object_add(o, "path", json_object_new_string(e->path));
+        json_object_array_add(arr, o);
+    }
+    g_ptr_array_unref(entries);
+    return arr;
+}
+
+static char *expand_exec_arg(const char *arg, const char *name, const char *desktop_path)
+{
+    GString *out = g_string_new(NULL);
+    for (const char *p = arg; *p; p++) {
+        if (*p != '%') {
+            g_string_append_c(out, *p);
+            continue;
+        }
+        p++;
+        if (!*p) break;
+        switch (*p) {
+        case '%': g_string_append_c(out, '%'); break;
+        case 'c': g_string_append(out, name ? name : ""); break;
+        case 'k': g_string_append(out, desktop_path ? desktop_path : ""); break;
+        case 'i': break;
+        default: break;
+        }
+    }
+    return g_string_free(out, FALSE);
+}
+
+static json_object *apps_launch(json_object *params, char **err_code, char **err_msg)
+{
+    const char *id = param_str(params, "id");
+    if (!id || !*id) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "app id is required");
+        return NULL;
+    }
+    GPtrArray *entries = scan_desktop_entries();
+    struct desktop_entry *target = NULL;
+    for (guint i = 0; i < entries->len; i++) {
+        struct desktop_entry *e = g_ptr_array_index(entries, i);
+        if (strcmp(e->id, id) == 0) {
+            target = g_new(struct desktop_entry, 1);
+            target->id = g_strdup(e->id);
+            target->name = g_strdup(e->name);
+            target->exec = g_strdup(e->exec);
+            target->icon = g_strdup(e->icon);
+            target->comment = g_strdup(e->comment);
+            target->categories = g_strdup(e->categories);
+            target->path = g_strdup(e->path);
+            target->terminal = e->terminal;
+            break;
+        }
+    }
+    g_ptr_array_unref(entries);
+    if (!target) {
+        set_error(err_code, err_msg, "NOT_FOUND", "app not found");
+        return NULL;
+    }
+    if (target->terminal) {
+        set_error(err_code, err_msg, "TERMINAL_APP", "Terminal=true entries are not supported yet");
+        desktop_entry_free(target);
+        return NULL;
+    }
+
+    int argc = 0;
+    char **argv = NULL;
+    GError *err = NULL;
+    if (!g_shell_parse_argv(target->exec, &argc, &argv, &err)) {
+        set_error(err_code, err_msg, "EXEC_PARSE", err ? err->message : "invalid Exec");
+        if (err) g_error_free(err);
+        desktop_entry_free(target);
+        return NULL;
+    }
+    char **final_argv = g_new0(char *, (gsize)argc + 2);
+    int out_n = 0;
+    for (int i = 0; i < argc; i++) {
+        char *expanded = expand_exec_arg(argv[i], target->name, target->path);
+        if (!*expanded) {
+            g_free(expanded);
+            continue;
+        }
+        final_argv[out_n++] = expanded;
+    }
+    g_strfreev(argv);
+    if (out_n == 0) {
+        g_free(final_argv);
+        set_error(err_code, err_msg, "EXEC_EMPTY", "exec produced no command");
+        desktop_entry_free(target);
+        return NULL;
+    }
+
+    GPid pid = 0;
+    if (!g_spawn_async(NULL, final_argv, NULL, G_SPAWN_SEARCH_PATH,
+                       NULL, NULL, &pid, &err)) {
+        set_error(err_code, err_msg, "SPAWN_FAILED", err ? err->message : "failed to launch app");
+        if (err) g_error_free(err);
+        g_strfreev(final_argv);
+        desktop_entry_free(target);
+        return NULL;
+    }
+    json_object *res = json_object_new_object();
+    json_object_object_add(res, "id", json_object_new_string(target->id));
+    json_object_object_add(res, "pid", json_object_new_int64((int64_t)pid));
+    g_strfreev(final_argv);
+    desktop_entry_free(target);
+    return res;
+}
+
+/* ------------------------------------------------------------------ */
+/* Files                                                              */
+/* ------------------------------------------------------------------ */
+
+static GPtrArray *allowed_files_roots(void)
+{
+    GPtrArray *roots = g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_add(roots, g_strdup(g_get_home_dir()));
+    g_ptr_array_add(roots, g_strdup("/media"));
+    g_ptr_array_add(roots, g_strdup("/mnt"));
+    g_ptr_array_add(roots, g_strdup("/run/media"));
+    const char *extra = g_getenv("OKDE_FILES_ROOTS");
+    if (extra && *extra) {
+        char **parts = g_strsplit(extra, ":", -1);
+        for (int i = 0; parts[i]; i++) {
+            if (*parts[i]) g_ptr_array_add(roots, g_canonicalize_filename(parts[i], NULL));
+        }
+        g_strfreev(parts);
+    }
+    return roots;
+}
+
+static gboolean path_allowed(const char *path)
+{
+    if (!path || !*path || path[0] != '/') return FALSE;
+    char *canon = g_canonicalize_filename(path, NULL);
+    GPtrArray *roots = allowed_files_roots();
+    gboolean ok = FALSE;
+    for (guint i = 0; i < roots->len && !ok; i++) {
+        const char *root = g_ptr_array_index(roots, i);
+        size_t rl = strlen(root);
+        while (rl > 1 && root[rl - 1] == '/') rl--;
+        if (strncmp(canon, root, rl) == 0 &&
+            (canon[rl] == '\0' || canon[rl] == '/')) ok = TRUE;
+    }
+    g_ptr_array_unref(roots);
+    g_free(canon);
+    return ok;
+}
+
+static json_object *file_info(const char *path, const char *name)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0) return NULL;
+    json_object *o = json_object_new_object();
+    json_object_object_add(o, "path", json_object_new_string(path));
+    json_object_object_add(o, "name", json_object_new_string(name));
+    const char *kind = "other";
+    if (S_ISLNK(st.st_mode)) kind = "symlink";
+    else if (S_ISDIR(st.st_mode)) kind = "directory";
+    else if (S_ISREG(st.st_mode)) kind = "file";
+    json_object_object_add(o, "kind", json_object_new_string(kind));
+    json_object_object_add(o, "size", json_object_new_int64((int64_t)st.st_size));
+    json_object_object_add(o, "mtime", json_object_new_int64((int64_t)st.st_mtime));
+    json_object_object_add(o, "hidden", json_object_new_boolean(name[0] == '.'));
+    char mode[16];
+    snprintf(mode, sizeof(mode), "%04o", (unsigned)(st.st_mode & 07777));
+    json_object_object_add(o, "mode", json_object_new_string(mode));
+    return o;
+}
+
+static gint file_info_cmp(gconstpointer a, gconstpointer b)
+{
+    json_object *oa = *(json_object *const *)a;
+    json_object *ob = *(json_object *const *)b;
+    json_object *va = NULL, *vb = NULL;
+    const char *ka = "", *kb = "";
+    const char *na = "", *nb = "";
+    json_object_object_get_ex(oa, "kind", &va);
+    json_object_object_get_ex(ob, "kind", &vb);
+    json_object_object_get_ex(oa, "name", &va);
+    json_object_object_get_ex(ob, "name", &vb);
+    (void)ka; (void)kb;
+    json_object_object_get_ex(oa, "kind", &va);
+    json_object_object_get_ex(ob, "kind", &vb);
+    const char *kinda = va ? json_object_get_string(va) : "";
+    const char *kindb = vb ? json_object_get_string(vb) : "";
+    gboolean da = strcmp(kinda, "directory") == 0;
+    gboolean db = strcmp(kindb, "directory") == 0;
+    if (da != db) return da ? -1 : 1;
+    json_object_object_get_ex(oa, "name", &va);
+    json_object_object_get_ex(ob, "name", &vb);
+    na = va ? json_object_get_string(va) : "";
+    nb = vb ? json_object_get_string(vb) : "";
+    return g_utf8_collate(na, nb);
+}
+
+static gboolean copy_recursive(const char *src, const char *dst, GError **err)
+{
+    GStatBuf st;
+    if (g_lstat(src, &st) != 0) {
+        g_set_error(err, G_FILE_ERROR, g_file_error_from_errno(errno), "%s", strerror(errno));
+        return FALSE;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        if (g_mkdir_with_parents(dst, 0755) != 0) {
+            g_set_error(err, G_FILE_ERROR, g_file_error_from_errno(errno), "%s", strerror(errno));
+            return FALSE;
+        }
+        GDir *d = g_dir_open(src, 0, err);
+        if (!d) return FALSE;
+        const char *name;
+        gboolean ok = TRUE;
+        while ((name = g_dir_read_name(d)) != NULL) {
+            char *s = g_build_filename(src, name, NULL);
+            char *t = g_build_filename(dst, name, NULL);
+            ok = copy_recursive(s, t, err);
+            g_free(s);
+            g_free(t);
+            if (!ok) break;
+        }
+        g_dir_close(d);
+        return ok;
+    }
+    GFile *sf = g_file_new_for_path(src);
+    GFile *df = g_file_new_for_path(dst);
+    gboolean ok = g_file_copy(sf, df, G_FILE_COPY_OVERWRITE, NULL, NULL, NULL, err);
+    g_object_unref(sf);
+    g_object_unref(df);
+    return ok;
+}
+
+static void json_ptr_unref(gpointer p)
+{
+    json_object_put((json_object *)p);
+}
+
+static json_object *files_list(json_object *params, char **err_code, char **err_msg)
+{
+    const char *path = param_str(params, "path");
+    if (!path || !*path) path = g_get_home_dir();
+    if (!path_allowed(path)) {
+        set_error(err_code, err_msg, "AUTH_DENIED", "path is outside allowed roots");
+        return NULL;
+    }
+    gboolean show_hidden = param_bool(params, "showHidden", FALSE);
+    GDir *d = g_dir_open(path, 0, NULL);
+    if (!d) {
+        set_error(err_code, err_msg, "NOT_FOUND", g_strerror(errno));
+        return NULL;
+    }
+    GPtrArray *items = g_ptr_array_new_with_free_func(json_ptr_unref);
+    const char *name;
+    while ((name = g_dir_read_name(d)) != NULL) {
+        if (!show_hidden && name[0] == '.') continue;
+        char *full = g_build_filename(path, name, NULL);
+        json_object *o = file_info(full, name);
+        if (o) g_ptr_array_add(items, o);
+        g_free(full);
+    }
+    g_dir_close(d);
+    g_ptr_array_sort(items, file_info_cmp);
+    json_object *arr = json_object_new_array();
+    for (guint i = 0; i < items->len; i++) {
+        json_object *o = g_ptr_array_index(items, i);
+        json_object_array_add(arr, json_object_get(o));
+    }
+    g_ptr_array_unref(items);
+    json_object *res = json_object_new_object();
+    json_object_object_add(res, "path", json_object_new_string(path));
+    json_object_object_add(res, "entries", arr);
+    return res;
+}
+
+static json_object *files_stat(json_object *params, char **err_code, char **err_msg)
+{
+    const char *path = param_str(params, "path");
+    if (!path || !path_allowed(path)) {
+        set_error(err_code, err_msg, "AUTH_DENIED", "invalid path");
+        return NULL;
+    }
+    char *base = g_path_get_basename(path);
+    json_object *o = file_info(path, base);
+    g_free(base);
+    if (!o) {
+        set_error(err_code, err_msg, "NOT_FOUND", g_strerror(errno));
+        return NULL;
+    }
+    return o;
+}
+
+static json_object *files_mkdir(json_object *params, char **err_code, char **err_msg)
+{
+    const char *path = param_str(params, "path");
+    if (!path || !path_allowed(path)) {
+        set_error(err_code, err_msg, "AUTH_DENIED", "invalid path");
+        return NULL;
+    }
+    if (mkdir(path, 0755) != 0) {
+        set_error(err_code, err_msg, "IO_ERROR", g_strerror(errno));
+        return NULL;
+    }
+    return files_stat(params, err_code, err_msg);
+}
+
+static json_object *files_rename(json_object *params, char **err_code, char **err_msg)
+{
+    const char *path = param_str(params, "path");
+    const char *to = param_str(params, "to");
+    const char *name = param_str(params, "name");
+    if (!path || !*path) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "path is required");
+        return NULL;
+    }
+    char *dest = NULL;
+    if (to && *to) dest = g_strdup(to);
+    else if (name && *name) {
+        if (strchr(name, '/')) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "name must not contain slash");
+            return NULL;
+        }
+        char *dir = g_path_get_dirname(path);
+        dest = g_build_filename(dir, name, NULL);
+        g_free(dir);
+    } else {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "to or name is required");
+        return NULL;
+    }
+    if (!path_allowed(path) || !path_allowed(dest)) {
+        set_error(err_code, err_msg, "AUTH_DENIED", "path is outside allowed roots");
+        g_free(dest);
+        return NULL;
+    }
+    if (rename(path, dest) != 0) {
+        set_error(err_code, err_msg, "IO_ERROR", g_strerror(errno));
+        g_free(dest);
+        return NULL;
+    }
+    json_object *res = json_object_new_object();
+    json_object_object_add(res, "path", json_object_new_string(dest));
+    g_free(dest);
+    return res;
+}
+
+static json_object *files_copy(json_object *params, char **err_code, char **err_msg)
+{
+    const char *path = param_str(params, "path");
+    const char *to = param_str(params, "to");
+    if (!path || !to || !path_allowed(path) || !path_allowed(to)) {
+        set_error(err_code, err_msg, "AUTH_DENIED", "invalid path");
+        return NULL;
+    }
+    GError *err = NULL;
+    if (!copy_recursive(path, to, &err)) {
+        set_error(err_code, err_msg, "IO_ERROR", err ? err->message : "copy failed");
+        if (err) g_error_free(err);
+        return NULL;
+    }
+    json_object *res = json_object_new_object();
+    json_object_object_add(res, "to", json_object_new_string(to));
+    return res;
+}
+
+static gboolean remove_tree(const char *path, GError **err)
+{
+    GStatBuf st;
+    if (g_lstat(path, &st) != 0) {
+        g_set_error(err, G_FILE_ERROR, g_file_error_from_errno(errno), "%s", strerror(errno));
+        return FALSE;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        if (g_unlink(path) != 0) {
+            g_set_error(err, G_FILE_ERROR, g_file_error_from_errno(errno), "%s", strerror(errno));
+            return FALSE;
+        }
+        return TRUE;
+    }
+    GDir *d = g_dir_open(path, 0, err);
+    if (!d) return FALSE;
+    const char *name;
+    gboolean ok = TRUE;
+    while ((name = g_dir_read_name(d)) != NULL) {
+        char *child = g_build_filename(path, name, NULL);
+        ok = remove_tree(child, err);
+        g_free(child);
+        if (!ok) break;
+    }
+    g_dir_close(d);
+    if (ok && g_rmdir(path) != 0) {
+        g_set_error(err, G_FILE_ERROR, g_file_error_from_errno(errno), "%s", strerror(errno));
+        return FALSE;
+    }
+    return ok;
+}
+
+static json_object *files_delete(json_object *params, char **err_code, char **err_msg)
+{
+    const char *path = param_str(params, "path");
+    if (!path || !path_allowed(path) || strcmp(path, "/") == 0) {
+        set_error(err_code, err_msg, "AUTH_DENIED", "invalid path");
+        return NULL;
+    }
+    gboolean recursive = param_bool(params, "recursive", FALSE);
+    if (recursive) {
+        GError *err = NULL;
+        if (!remove_tree(path, &err)) {
+            set_error(err_code, err_msg, "IO_ERROR", err ? err->message : "delete failed");
+            if (err) g_error_free(err);
+            return NULL;
+        }
+    } else {
+        GStatBuf st;
+        if (g_lstat(path, &st) != 0) {
+            set_error(err_code, err_msg, "NOT_FOUND", g_strerror(errno));
+            return NULL;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            if (g_rmdir(path) != 0) {
+                set_error(err_code, err_msg, "IO_ERROR", g_strerror(errno));
+                return NULL;
+            }
+        } else if (g_unlink(path) != 0) {
+            set_error(err_code, err_msg, "IO_ERROR", g_strerror(errno));
+            return NULL;
+        }
+    }
+    return json_object_new_object();
+}
+
+static json_object *files_trash(json_object *params, char **err_code, char **err_msg)
+{
+    const char *path = param_str(params, "path");
+    if (!path || !path_allowed(path) || strcmp(path, "/") == 0) {
+        set_error(err_code, err_msg, "AUTH_DENIED", "invalid path");
+        return NULL;
+    }
+    char *trash_dir = g_build_filename(g_get_user_data_dir(), "Trash", "files", NULL);
+    g_mkdir_with_parents(trash_dir, 0700);
+    char *base = g_path_get_basename(path);
+    char *dest = g_build_filename(trash_dir, base, NULL);
+    int suffix = 1;
+    while (g_file_test(dest, G_FILE_TEST_EXISTS)) {
+        g_free(dest);
+        char *n = g_strdup_printf("%s.%d", base, suffix++);
+        dest = g_build_filename(trash_dir, n, NULL);
+        g_free(n);
+    }
+    if (rename(path, dest) != 0) {
+        GError *err = NULL;
+        if (!copy_recursive(path, dest, &err) || !remove_tree(path, &err)) {
+            set_error(err_code, err_msg, "IO_ERROR", err ? err->message : "trash failed");
+            if (err) g_error_free(err);
+            g_free(base);
+            g_free(dest);
+            g_free(trash_dir);
+            return NULL;
+        }
+    }
+    char *info_dir = g_build_filename(g_get_user_data_dir(), "Trash", "info", NULL);
+    g_mkdir_with_parents(info_dir, 0700);
+    char *destbase = g_path_get_basename(dest);
+    char *info_name = g_strdup_printf("%s.trashinfo", destbase);
+    char *info_path = g_build_filename(info_dir, info_name, NULL);
+    GDateTime *now = g_date_time_new_now_local();
+    char *when = g_date_time_format(now, "%Y-%m-%dT%H:%M:%S");
+    char *info = g_strdup_printf("[Trash Info]\nPath=%s\nDeletionDate=%s\n", path, when);
+    g_file_set_contents(info_path, info, -1, NULL);
+    json_object *res = json_object_new_object();
+    json_object_object_add(res, "trashedPath", json_object_new_string(dest));
+    g_free(base); g_free(dest); g_free(trash_dir);
+    g_free(info_dir); g_free(destbase); g_free(info_name); g_free(info_path);
+    g_free(when); g_free(info); g_date_time_unref(now);
+    return res;
+}
+
+static json_object *files_open(json_object *params, char **err_code, char **err_msg)
+{
+    const char *path = param_str(params, "path");
+    if (!path || !path_allowed(path)) {
+        set_error(err_code, err_msg, "AUTH_DENIED", "invalid path");
+        return NULL;
+    }
+    char *argv[] = {(char *)"xdg-open", (char *)path, NULL};
+    GError *err = NULL;
+    if (!g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, &err)) {
+        set_error(err_code, err_msg, "SPAWN_FAILED", err ? err->message : "xdg-open failed");
+        if (err) g_error_free(err);
+        return NULL;
+    }
+    return json_object_new_object();
+}
+
+/* ------------------------------------------------------------------ */
+/* Terminal / PTY                                                     */
+/* ------------------------------------------------------------------ */
+
+struct terminal {
+    char id[32];
+    int fd;
+    pid_t pid;
+    gboolean closed;
+    struct terminal *next;
+};
+
+static struct terminal *g_terminals = NULL;
+static pthread_mutex_t g_term_mu = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long g_term_seq = 0;
+
+static gpointer terminal_reader(gpointer data)
+{
+    struct terminal *t = data;
+    char buf[8192];
+    for (;;) {
+        ssize_t r = read(t->fd, buf, sizeof(buf));
+        if (r <= 0) break;
+        char *b64 = g_base64_encode((const guchar *)buf, (gsize)r);
+        json_object *params = json_object_new_object();
+        json_object_object_add(params, "id", json_object_new_string(t->id));
+        json_object_object_add(params, "data", json_object_new_string(b64));
+        broadcast_event("terminal.output", params);
+        g_free(b64);
+    }
+    int status = 0;
+    waitpid(t->pid, &status, 0);
+    pthread_mutex_lock(&g_term_mu);
+    t->closed = TRUE;
+    pthread_mutex_unlock(&g_term_mu);
+    close(t->fd);
+    t->fd = -1;
+    json_object *params = json_object_new_object();
+    json_object_object_add(params, "id", json_object_new_string(t->id));
+    if (WIFEXITED(status))
+        json_object_object_add(params, "exitCode", json_object_new_int(WEXITSTATUS(status)));
+    else if (WIFSIGNALED(status))
+        json_object_object_add(params, "exitCode", json_object_new_int(128 + WTERMSIG(status)));
+    else
+        json_object_object_add(params, "exitCode", json_object_new_int(-1));
+    broadcast_event("terminal.exit", params);
+    /* keep the struct in g_terminals as a closed tombstone; avoid dangling pointers */
+    return NULL;
+}
+
+static struct terminal *find_terminal_locked(const char *id)
+{
+    for (struct terminal *t = g_terminals; t; t = t->next) {
+        if (strcmp(t->id, id) == 0) return t;
+    }
+    return NULL;
+}
+
+static json_object *terminal_open(json_object *params, char **err_code, char **err_msg)
+{
+    int rows = param_int(params, "rows", 24);
+    int cols = param_int(params, "cols", 80);
+    if (rows < 2) rows = 2;
+    if (cols < 2) cols = 2;
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_row = (unsigned short)rows;
+    ws.ws_col = (unsigned short)cols;
+
+    const char *shell = g_getenv("SHELL");
+    if (!shell || !*shell) shell = "/bin/bash";
+    if (access(shell, X_OK) != 0) shell = "/bin/sh";
+    char *base = g_path_get_basename(shell);
+
+    int master = -1;
+    pid_t pid = forkpty(&master, NULL, NULL, &ws);
+    if (pid < 0) {
+        set_error(err_code, err_msg, "PTY_FAILED", strerror(errno));
+        g_free(base);
+        return NULL;
+    }
+    if (pid == 0) {
+        g_setenv("TERM", "xterm-256color", TRUE);
+        g_setenv("COLORTERM", "truecolor", TRUE);
+        execl(shell, base, (char *)NULL);
+        _exit(127);
+    }
+    g_free(base);
+
+    struct terminal *t = g_new0(struct terminal, 1);
+    pthread_mutex_lock(&g_term_mu);
+    g_term_seq++;
+    snprintf(t->id, sizeof(t->id), "term-%lu", g_term_seq);
+    t->fd = master;
+    t->pid = pid;
+    t->closed = FALSE;
+    t->next = g_terminals;
+    g_terminals = t;
+    pthread_mutex_unlock(&g_term_mu);
+
+    GThread *th = g_thread_new("okde-term", terminal_reader, t);
+    g_thread_unref(th);
+
+    json_object *res = json_object_new_object();
+    json_object_object_add(res, "id", json_object_new_string(t->id));
+    return res;
+}
+
+static json_object *terminal_input(json_object *params, char **err_code, char **err_msg)
+{
+    const char *id = param_str(params, "id");
+    const char *b64 = param_str(params, "data");
+    if (!id || !b64) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "id and data are required");
+        return NULL;
+    }
+    gsize len = 0;
+    guchar *raw = g_base64_decode(b64, &len);
+    pthread_mutex_lock(&g_term_mu);
+    struct terminal *t = find_terminal_locked(id);
+    gboolean ok = t && !t->closed && t->fd >= 0;
+    int fd = ok ? t->fd : -1;
+    pthread_mutex_unlock(&g_term_mu);
+    if (!ok) {
+        g_free(raw);
+        set_error(err_code, err_msg, "NOT_FOUND", "terminal not found");
+        return NULL;
+    }
+    int w = okde_write_all(fd, raw, len);
+    g_free(raw);
+    if (w != 0) {
+        set_error(err_code, err_msg, "IO_ERROR", "write to pty failed");
+        return NULL;
+    }
+    return json_object_new_object();
+}
+
+static json_object *terminal_resize(json_object *params, char **err_code, char **err_msg)
+{
+    const char *id = param_str(params, "id");
+    int rows = param_int(params, "rows", 24);
+    int cols = param_int(params, "cols", 80);
+    if (!id || rows < 1 || cols < 1) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "id, rows, cols are required");
+        return NULL;
+    }
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_row = (unsigned short)rows;
+    ws.ws_col = (unsigned short)cols;
+    pthread_mutex_lock(&g_term_mu);
+    struct terminal *t = find_terminal_locked(id);
+    int fd = (t && !t->closed) ? t->fd : -1;
+    pthread_mutex_unlock(&g_term_mu);
+    if (fd < 0) {
+        set_error(err_code, err_msg, "NOT_FOUND", "terminal not found");
+        return NULL;
+    }
+    if (ioctl(fd, TIOCSWINSZ, &ws) != 0) {
+        set_error(err_code, err_msg, "IO_ERROR", strerror(errno));
+        return NULL;
+    }
+    return json_object_new_object();
+}
+
+static json_object *terminal_close(json_object *params, char **err_code, char **err_msg)
+{
+    const char *id = param_str(params, "id");
+    if (!id) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "id is required");
+        return NULL;
+    }
+    pthread_mutex_lock(&g_term_mu);
+    struct terminal *t = find_terminal_locked(id);
+    pid_t pid = (t && !t->closed) ? t->pid : -1;
+    pthread_mutex_unlock(&g_term_mu);
+    if (pid <= 0) {
+        set_error(err_code, err_msg, "NOT_FOUND", "terminal not found");
+        return NULL;
+    }
+    kill(pid, SIGHUP);
+    return json_object_new_object();
+}
+
+/* ------------------------------------------------------------------ */
+/* Session                                                            */
+/* ------------------------------------------------------------------ */
+
+static json_object *session_call(const char *method, json_object *params,
+                                 char **err_code, char **err_msg)
+{
+    (void)params;
+    if (strcmp(method, "session.lock") == 0) {
+        char *argv[] = {(char *)"loginctl", (char *)"lock-session", NULL};
+        GError *err = NULL;
+        if (!g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, &err)) {
+            set_error(err_code, err_msg, "SESSION_FAILED", err ? err->message : "loginctl failed");
+            if (err) g_error_free(err);
+            return NULL;
+        }
+        return json_object_new_object();
+    }
+    set_error(err_code, err_msg, "UNSUPPORTED",
+              "session.logout/reboot/shutdown are disabled in this stage for host safety");
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Request dispatch                                                   */
+/* ------------------------------------------------------------------ */
+
+static json_object *dispatch(const char *method, json_object *params,
+                             char **err_code, char **err_msg)
+{
+    if (!method) {
+        set_error(err_code, err_msg, "INVALID_REQUEST", "method is missing");
+        return NULL;
+    }
+    if (strcmp(method, "windows.list") == 0 ||
+        strcmp(method, "windows.activate") == 0 ||
+        strcmp(method, "windows.close") == 0 ||
+        strcmp(method, "windows.minimize") == 0 ||
+        strcmp(method, "windows.maximize") == 0 ||
+        strcmp(method, "windows.restore") == 0 ||
+        strcmp(method, "windows.move") == 0 ||
+        strcmp(method, "windows.resize") == 0 ||
+        strcmp(method, "windows.activate_workspace") == 0 ||
+        strcmp(method, "workspaces.list") == 0 ||
+        strcmp(method, "workspaces.activate") == 0 ||
+        strcmp(method, "monitors.list") == 0)
+        return wm_call(method, params, err_code, err_msg);
+
+    if (strcmp(method, "apps.list") == 0) return apps_list();
+    if (strcmp(method, "apps.get") == 0) {
+        const char *id = param_str(params, "id");
+        if (!id) { set_error(err_code, err_msg, "INVALID_PARAMS", "id is required"); return NULL; }
+        GPtrArray *entries = scan_desktop_entries();
+        json_object *found = NULL;
+        for (guint i = 0; i < entries->len; i++) {
+            struct desktop_entry *e = g_ptr_array_index(entries, i);
+            if (strcmp(e->id, id) == 0) {
+                found = json_object_new_object();
+                json_object_object_add(found, "id", json_object_new_string(e->id));
+                json_object_object_add(found, "name", json_object_new_string(e->name));
+                json_object_object_add(found, "exec", json_object_new_string(e->exec));
+                json_object_object_add(found, "icon", json_object_new_string(e->icon));
+                json_object_object_add(found, "comment", json_object_new_string(e->comment));
+                json_object_object_add(found, "categories", json_object_new_string(e->categories));
+                json_object_object_add(found, "terminal", json_object_new_boolean(e->terminal));
+                json_object_object_add(found, "path", json_object_new_string(e->path));
+                break;
+            }
+        }
+        g_ptr_array_unref(entries);
+        if (!found) set_error(err_code, err_msg, "NOT_FOUND", "app not found");
+        return found;
+    }
+    if (strcmp(method, "apps.launch") == 0) return apps_launch(params, err_code, err_msg);
+
+    if (strcmp(method, "settings.get") == 0) {
+        json_object *s = load_settings();
+        const char *key = param_str(params, "key");
+        if (key && *key) {
+            char **parts = g_strsplit(key, ".", -1);
+            json_object *cur = s;
+            for (int i = 0; parts[i] && cur; i++) {
+                json_object *next = NULL;
+                if (json_object_object_get_ex(cur, parts[i], &next)) cur = next;
+                else cur = NULL;
+            }
+            g_strfreev(parts);
+            json_object *found = cur ? json_object_get(cur) : NULL;
+            json_object_put(s);
+            if (!found) { set_error(err_code, err_msg, "NOT_FOUND", "settings key not found"); return NULL; }
+            json_object *res = json_object_new_object();
+            json_object_object_add(res, "key", json_object_new_string(key));
+            json_object_object_add(res, "value", found);
+            return res;
+        }
+        return s;
+    }
+    if (strcmp(method, "settings.schema") == 0) return settings_schema();
+    if (strcmp(method, "settings.set") == 0) {
+        const char *key = param_str(params, "key");
+        json_object *value = NULL;
+        if (!key || !json_object_object_get_ex(params, "value", &value)) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "key and value are required");
+            return NULL;
+        }
+        if (!setting_value_valid(key, value, err_code, err_msg)) return NULL;
+        json_object *s = load_settings();
+        char **parts = g_strsplit(key, ".", -1);
+        json_object *cur = s;
+        int n = (int)g_strv_length(parts);
+        gboolean ok = n > 0;
+        for (int i = 0; i < n - 1 && ok; i++) {
+            json_object *next = NULL;
+            if (json_object_object_get_ex(cur, parts[i], &next) && next &&
+                json_object_is_type(next, json_type_object)) cur = next;
+            else ok = FALSE;
+        }
+        if (ok) {
+            json_object_object_add(cur, parts[n - 1], json_object_get(value));
+            ok = save_settings(s);
+        }
+        g_strfreev(parts);
+        json_object_put(s);
+        if (!ok) {
+            set_error(err_code, err_msg, "IO_ERROR", "failed to save settings");
+            return NULL;
+        }
+        json_object *changed = json_object_new_object();
+        json_object_object_add(changed, "key", json_object_new_string(key));
+        json_object_object_add(changed, "value", json_object_get(value));
+        broadcast_event("settings.changed", changed);
+        json_object *res = json_object_new_object();
+        json_object_object_add(res, "key", json_object_new_string(key));
+        json_object_object_add(res, "value", json_object_get(value));
+        return res;
+    }
+
+    if (strcmp(method, "files.list") == 0) return files_list(params, err_code, err_msg);
+    if (strcmp(method, "files.stat") == 0) return files_stat(params, err_code, err_msg);
+    if (strcmp(method, "files.mkdir") == 0) return files_mkdir(params, err_code, err_msg);
+    if (strcmp(method, "files.rename") == 0) return files_rename(params, err_code, err_msg);
+    if (strcmp(method, "files.copy") == 0) return files_copy(params, err_code, err_msg);
+    if (strcmp(method, "files.move") == 0) return files_rename(params, err_code, err_msg);
+    if (strcmp(method, "files.delete") == 0) return files_delete(params, err_code, err_msg);
+    if (strcmp(method, "files.trash") == 0) return files_trash(params, err_code, err_msg);
+    if (strcmp(method, "files.open") == 0) return files_open(params, err_code, err_msg);
+
+    if (strcmp(method, "terminal.open") == 0) return terminal_open(params, err_code, err_msg);
+    if (strcmp(method, "terminal.input") == 0) return terminal_input(params, err_code, err_msg);
+    if (strcmp(method, "terminal.resize") == 0) return terminal_resize(params, err_code, err_msg);
+    if (strcmp(method, "terminal.close") == 0) return terminal_close(params, err_code, err_msg);
+
+    if (g_str_has_prefix(method, "session.")) return session_call(method, params, err_code, err_msg);
+
+    if (strcmp(method, "shell.requestOpen") == 0 ||
+        strcmp(method, "shell.requestClose") == 0) {
+        const char *kind = param_str(params, "kind");
+        if (!kind || !*kind) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "kind is required");
+            return NULL;
+        }
+        json_object *p = json_object_new_object();
+        json_object_object_add(p, "kind", json_object_new_string(kind));
+        broadcast_event(strcmp(method, "shell.requestOpen") == 0 ? "shell.open" : "shell.close", p);
+        return json_object_new_object();
+    }
+
+    if (strcmp(method, "system.info") == 0) {
+        json_object *res = json_object_new_object();
+        json_object_object_add(res, "name", json_object_new_string("ok-de"));
+        json_object_object_add(res, "version", json_object_new_string("0.2.0"));
+        json_object_object_add(res, "socket", json_object_new_string(g_socket_path));
+        json_object_object_add(res, "uiDir", json_object_new_string(g_ui_dir ? g_ui_dir : ""));
+        return res;
+    }
+
+    set_error(err_code, err_msg, "UNKNOWN_METHOD", "unknown method");
+    return NULL;
+}
+
+static json_object *make_json_null(void)
+{
+#if defined(JSON_C_VERSION_NUM) && JSON_C_VERSION_NUM >= 0x000E00
+    return json_object_new_null();
+#else
+    /* json-c 0.13 accepts a NULL member pointer as JSON null. */
+    return NULL;
+#endif
+}
+
+static char *handle_frame(const char *frame)
+{
+    json_object *req = json_tokener_parse(frame);
+    json_object *resp = json_object_new_object();
+    json_object *idobj = NULL;
+    if (!req || !json_object_is_type(req, json_type_object)) {
+        json_object_object_add(resp, "id", make_json_null());
+        json_object *err = json_object_new_object();
+        json_object_object_add(err, "code", json_object_new_string("PARSE_ERROR"));
+        json_object_object_add(err, "message", json_object_new_string("invalid json"));
+        json_object_object_add(resp, "error", err);
+        if (req) json_object_put(req);
+        char *out = strdup(json_object_to_json_string_ext(resp, JSON_C_TO_STRING_PLAIN));
+        json_object_put(resp);
+        return out;
+    }
+
+    if (json_object_object_get_ex(req, "id", &idobj) && idobj)
+        json_object_object_add(resp, "id", json_object_get(idobj));
+    else
+        json_object_object_add(resp, "id", make_json_null());
+
+    json_object *mobj = NULL, *pobj = NULL;
+    const char *method = NULL;
+    if (json_object_object_get_ex(req, "method", &mobj) && mobj &&
+        json_object_is_type(mobj, json_type_string))
+        method = json_object_get_string(mobj);
+    if (json_object_object_get_ex(req, "params", &pobj) && pobj &&
+        !json_object_is_type(pobj, json_type_object)) pobj = NULL;
+
+    char *code = NULL, *msg = NULL;
+    json_object *result = dispatch(method, pobj, &code, &msg);
+    if (code || msg) {
+        json_object *err = json_object_new_object();
+        json_object_object_add(err, "code", json_object_new_string(code ? code : "ERROR"));
+        json_object_object_add(err, "message", json_object_new_string(msg ? msg : "error"));
+        json_object_object_add(resp, "error", err);
+    } else {
+        json_object_object_add(resp, "result", result ? result : json_object_new_object());
+    }
+    g_free(code);
+    g_free(msg);
+
+    char *out = strdup(json_object_to_json_string_ext(resp, JSON_C_TO_STRING_PLAIN));
+    json_object_put(req);
+    json_object_put(resp);
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Server                                                             */
+/* ------------------------------------------------------------------ */
+
+static gpointer client_thread(gpointer data)
+{
+    struct client *c = data;
+    char *frame = NULL;
+    while (okde_read_frame(c->fd, &frame, NULL) == 0) {
+        char *out = handle_frame(frame);
+        free(frame);
+        frame = NULL;
+        size_t len = strlen(out);
+        pthread_mutex_lock(&c->wlock);
+        okde_write_frame(c->fd, out, len);
+        pthread_mutex_unlock(&c->wlock);
+        free(out);
+    }
+    pthread_mutex_lock(&g_clients_mu);
+    struct client **pp = &g_clients;
+    while (*pp && *pp != c) pp = &(*pp)->next;
+    if (*pp == c) *pp = c->next;
+    pthread_mutex_unlock(&g_clients_mu);
+    close(c->fd);
+    pthread_mutex_destroy(&c->wlock);
+    g_free(c);
+    return NULL;
+}
+
+static int socket_path_is_safe(const char *path)
+{
+    struct sockaddr_un addr;
+    return path && strlen(path) < sizeof(addr.sun_path);
+}
+
+int main(int argc, char **argv)
+{
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) g_socket_path = g_strdup(argv[++i]);
+        else if (strcmp(argv[i], "--wm-socket") == 0 && i + 1 < argc) g_wm_socket_path = g_strdup(argv[++i]);
+        else if (strcmp(argv[i], "--ui-dir") == 0 && i + 1 < argc) g_ui_dir = g_strdup(argv[++i]);
+    }
+    const char *runtime = g_getenv("XDG_RUNTIME_DIR");
+    char *derived_runtime = NULL;
+    if (!runtime || !*runtime) {
+        derived_runtime = g_strdup_printf("/tmp/okde-runtime-%lu", (unsigned long)getuid());
+        runtime = derived_runtime;
+    }
+    char *derived_sock = NULL;
+    if (!g_socket_path) {
+        derived_sock = g_strdup_printf("%s/ok-de/backend.sock", runtime);
+        g_socket_path = derived_sock;
+    }
+    char *derived_wm = NULL;
+    if (!g_wm_socket_path) {
+        derived_wm = g_strdup_printf("%s/ok-de/wmhelper.sock", runtime);
+        g_wm_socket_path = derived_wm;
+    }
+    if (!socket_path_is_safe(g_socket_path) || !socket_path_is_safe(g_wm_socket_path)) {
+        fprintf(stderr, "ok-de-backendd: socket path too long\n");
+        return 2;
+    }
+
+    char *dir = g_path_get_dirname(g_socket_path);
+    if (g_mkdir_with_parents(dir, 0700) != 0) {
+        fprintf(stderr, "ok-de-backendd: mkdir %s: %s\n", dir, strerror(errno));
+        return 1;
+    }
+    chmod(dir, 0700);
+    g_free(dir);
+    unlink(g_socket_path);
+
+    int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (srv < 0) {
+        perror("socket");
+        return 1;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, g_socket_path, sizeof(addr.sun_path) - 1);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        perror("bind");
+        close(srv);
+        return 1;
+    }
+    chmod(g_socket_path, 0600);
+    if (listen(srv, 32) != 0) {
+        perror("listen");
+        close(srv);
+        return 1;
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    while (g_running) {
+        struct pollfd pfd = {.fd = srv, .events = POLLIN};
+        int pr = poll(&pfd, 1, 500);
+        if (pr <= 0) {
+            if (pr < 0 && errno == EINTR) continue;
+            continue;
+        }
+        int cfd = accept4(srv, NULL, NULL, SOCK_CLOEXEC);
+        if (cfd < 0) continue;
+        struct ucred cred;
+        socklen_t clen = sizeof(cred);
+        if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 ||
+            cred.uid != getuid()) {
+            close(cfd);
+            continue;
+        }
+        struct client *c = g_new0(struct client, 1);
+        c->fd = cfd;
+        pthread_mutex_init(&c->wlock, NULL);
+        pthread_mutex_lock(&g_clients_mu);
+        c->next = g_clients;
+        g_clients = c;
+        pthread_mutex_unlock(&g_clients_mu);
+        GThread *th = g_thread_new("okde-client", client_thread, c);
+        g_thread_unref(th);
+    }
+
+    close(srv);
+    unlink(g_socket_path);
+    g_free(g_socket_path);
+    g_free(g_wm_socket_path);
+    g_free(g_ui_dir);
+    g_free(derived_runtime);
+    g_free(derived_sock);
+    g_free(derived_wm);
+    return 0;
+}

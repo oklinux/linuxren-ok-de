@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de Settings</title>
+<link rel="stylesheet" href="../common/okde.css">
+<style>
+  #form { flex: 1 1 auto; overflow: auto; background: #fbfaf6; border: 1px solid #aaa69d; padding: 10px 12px; }
+  .settings-section { font-weight: bold; color: #1f4f86; border-bottom: 1px solid #c8d6e6; padding: 4px 0 3px; margin: 2px 0 4px; }
+  .actions { display: flex; gap: 6px; align-items: center; }
+  .actions .status { flex: 1 1 auto; font-size: 12px; color: #444; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title">ok-de 控制中心</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body">
+    <div id="form"><div style="color:#666;">正在读取设置...</div></div>
+    <div class="actions">
+      <span class="status" id="status"></span>
+      <button class="bevel-btn" id="reload">重新读取</button>
+      <button class="bevel-btn" id="save">保存设置</button>
+    </div>
+  </div>
+</div>
+<script src="../common/okde.js"></script>
+<script src="settings.js"></script>
+</body>
+</html>

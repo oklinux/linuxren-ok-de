@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de Panel</title>
+<link rel="stylesheet" href="../common/okde.css">
+<style>
+  html, body { background: transparent; }
+  #bar {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: stretch;
+    gap: 3px;
+    padding: 2px 4px;
+    background: linear-gradient(#f7f6f2, #e6e4dd 45%, #d8d5cd);
+    border-top: 1px solid #ffffff;
+    border-bottom: 1px solid #8f8c84;
+    box-shadow: inset 0 1px 0 #fff;
+  }
+  #start {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 10px 0 6px;
+    border: 1px solid #8c5a18;
+    border-top-color: #fff1c9;
+    border-left-color: #fff1c9;
+    background: linear-gradient(#fff7da, #e8d190);
+    font-weight: bold;
+    cursor: pointer;
+    border-radius: 2px;
+    white-space: nowrap;
+  }
+  #start:hover { background: linear-gradient(#fffdf2, #f0dda6); }
+  #start:active { background: #dfc680; border-top-color: #8c5a18; border-left-color: #8c5a18; }
+  .start-mark {
+    width: 18px;
+    height: 18px;
+    border-radius: 3px;
+    background: linear-gradient(135deg, #e05648, #a92d21);
+    color: #fff;
+    font-size: 10px;
+    font-weight: bold;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.5);
+  }
+  .panel-sep {
+    width: 1px;
+    margin: 4px 2px;
+    background: #bab6ad;
+    box-shadow: 1px 0 0 #fff;
+  }
+  .quick {
+    width: 27px;
+    border: 1px solid transparent;
+    background: transparent;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+    border-radius: 2px;
+  }
+  .quick:hover { border-color: #9cb8d8; background: linear-gradient(#f8fbff, #dbe8f7); }
+  .quick svg { width: 20px; height: 20px; }
+  #tasks {
+    flex: 1 1 auto;
+    min-width: 20px;
+    display: flex;
+    align-items: stretch;
+    gap: 3px;
+    overflow: hidden;
+  }
+  .task {
+    min-width: 84px;
+    max-width: 190px;
+    flex: 1 1 130px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 3px 0 7px;
+    border: 1px solid #9b978e;
+    border-top-color: #fff;
+    border-left-color: #fff;
+    background: linear-gradient(#f1f0eb, #dcd9d2);
+    cursor: pointer;
+    overflow: hidden;
+  }
+  .task:hover { background: linear-gradient(#ffffff, #e2ecf8); border-color: #7da4ce; }
+  .task.active { background: linear-gradient(#d4e3f4, #b8d0ea); border-color: #5d89ba; font-weight: bold; }
+  .task .ttl { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+  .task .x {
+    flex: 0 0 15px;
+    width: 15px;
+    height: 15px;
+    line-height: 12px;
+    text-align: center;
+    font-size: 12px;
+    color: #555;
+    border: 1px solid transparent;
+    border-radius: 2px;
+  }
+  .task .x:hover { color: #fff; background: #c0392b; border-color: #7e231b; }
+  .tray {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 0 4px 0 5px;
+    border-left: 1px solid #b7b3aa;
+    box-shadow: inset 1px 0 0 #fff;
+  }
+  #workspaces { display: flex; gap: 2px; }
+  .ws {
+    width: 17px;
+    height: 20px;
+    font-size: 11px;
+    padding: 0;
+    border: 1px solid #9c988f;
+    background: #e9e7e1;
+    cursor: pointer;
+    border-radius: 1px;
+    color: #333;
+  }
+  .ws.active { background: #4d86c5; color: #fff; border-color: #2e5f95; font-weight: bold; }
+  .tray-icon { width: 20px; height: 20px; display: flex; align-items: center; justify-content: center; }
+  .clock {
+    min-width: 62px;
+    text-align: center;
+    line-height: 1.08;
+    font-size: 11px;
+    padding: 0 2px;
+    white-space: nowrap;
+    color: #222;
+  }
+  .clock #clock-time { font-size: 13px; font-weight: bold; letter-spacing: .3px; }
+  .clock #clock-date { color: #444; }
+  #panel-error {
+    position: absolute;
+    left: 50%;
+    bottom: 36px;
+    transform: translateX(-50%);
+    background: #fff3cd;
+    color: #6b4b00;
+    border: 1px solid #c9a227;
+    padding: 5px 10px;
+    display: none;
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<div id="bar">
+  <button id="start" title="打开启动器"><span class="start-mark">ok</span><span>开始</span></button>
+  <div class="panel-sep"></div>
+  <button class="quick" data-kind="files" title="文件管理器"></button>
+  <button class="quick" data-kind="terminal" title="终端"></button>
+  <button class="quick" data-kind="settings" title="控制中心"></button>
+  <button class="quick" id="show-desktop" title="显示桌面"><svg viewBox="0 0 24 24" width="20" height="20"><rect x="3" y="5" width="18" height="14" rx="1" fill="#dfeaf4" stroke="#456" stroke-width="1.5"/><path d="M7 9h10M7 12h7" stroke="#567" stroke-width="1.5"/></svg></button>
+  <div class="panel-sep"></div>
+  <div id="tasks"></div>
+  <div class="tray">
+    <div id="workspaces"></div>
+    <div class="tray-icon" title="音量"><svg viewBox="0 0 24 24" width="18" height="18"><path d="M4 9h4l5-4v14l-5-4H4z" fill="#77838f" stroke="#455"/><path d="M16 8c1.8 1.5 1.8 6.5 0 8" fill="none" stroke="#455" stroke-width="1.8" stroke-linecap="round"/></svg></div>
+    <div class="clock"><div id="clock-time">--:--</div><div id="clock-date">----</div></div>
+  </div>
+</div>
+<div id="panel-error"></div>
+<script src="../common/okde.js"></script>
+<script src="panel.js"></script>
+</body>
+</html>

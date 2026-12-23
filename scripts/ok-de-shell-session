@@ -1,0 +1,137 @@
+#!/bin/sh
+# ok-de HTML/JS 桌面会话启动脚本。
+# 由 ok-de-session 直接拉起，按依赖顺序启动：
+#   ok-de-settingsd -> ok-de-wm -> ok-de-wmhelper -> ok-de-backendd -> ok-de-shell
+# Web 引擎在安装时绑定（webengine.conf），脚本不切换引擎、不自动回退。
+set -u
+
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PREFIX="${OKDE_PREFIX:-$(dirname "$SELF_DIR")}"
+BINDIR="${OKDE_BINDIR:-$PREFIX/bin}"
+CONFIG="${OKDE_CONFIG:-$PREFIX/etc/ok-de/webengine.conf}"
+if [ ! -f "$CONFIG" ] && [ -f /etc/ok-de/webengine.conf ]; then
+    CONFIG=/etc/ok-de/webengine.conf
+fi
+ENGINE_DIR="${OKDE_ENGINE_DIR:-$PREFIX/lib/ok-de/shell/engines}"
+UI_DIR="${OKDE_UI_DIR:-$PREFIX/share/ok-de/ui}"
+
+# 非 /usr 前缀（开发/测试前缀）运行时补齐环境；/usr 安装时这些路径本来就在默认位置。
+if [ "$PREFIX" != "/usr" ]; then
+    export PATH="$BINDIR:$PATH"
+    export LD_LIBRARY_PATH="$PREFIX/lib/x86_64-linux-gnu:$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export XDG_CONFIG_DIRS="$PREFIX/etc/xdg:${XDG_CONFIG_DIRS:-/etc/xdg}"
+    export XDG_DATA_DIRS="$PREFIX/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+    if [ -d "$PREFIX/share/glib-2.0/schemas" ]; then
+        export GSETTINGS_SCHEMA_DIR="$PREFIX/share/glib-2.0/schemas"
+    fi
+fi
+
+RUNTIME_BASE="${XDG_RUNTIME_DIR:-/tmp/ok-de-runtime-$(id -u)}"
+RUNTIME_DIR="$RUNTIME_BASE/ok-de"
+SHELL_SOCKET="$RUNTIME_DIR/backend.sock"
+WM_SOCKET="$RUNTIME_DIR/wmhelper.sock"
+LOG_DIR="${OKDE_SESSION_LOG_DIR:-$RUNTIME_DIR/logs}"
+mkdir -p "$RUNTIME_DIR" "$LOG_DIR"
+chmod 700 "$RUNTIME_DIR"
+
+for f in "$BINDIR/ok-de-settingsd" "$BINDIR/ok-de-wm" "$BINDIR/ok-de-wmhelper" \
+         "$BINDIR/ok-de-backendd" "$BINDIR/ok-de-shell"; do
+    if [ ! -x "$f" ]; then
+        echo "ok-de-shell-session: missing executable: $f" >&2
+        exit 1
+    fi
+done
+if [ ! -d "$UI_DIR" ]; then
+    echo "ok-de-shell-session: missing UI directory: $UI_DIR" >&2
+    exit 1
+fi
+if [ ! -d "$ENGINE_DIR" ]; then
+    echo "ok-de-shell-session: missing engine directory: $ENGINE_DIR" >&2
+    exit 1
+fi
+
+SM_DBUS_ACTIVATED=0
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    SM_DBUS_ACTIVATED=1
+fi
+if [ "$SM_DBUS_ACTIVATED" = 1 ]; then
+    echo "ok-de-shell-session: warning: DBUS_SESSION_BUS_ADDRESS is not set; D-Bus activation may be unavailable" >&2
+fi
+
+SETTINGSD_PID=""
+WM_PID=""
+WMHELPER_PID=""
+BACKENDD_PID=""
+SHELL_PID=""
+
+cleanup() {
+    [ -n "$SHELL_PID" ] && kill "$SHELL_PID" 2>/dev/null || true
+    [ -n "$BACKENDD_PID" ] && kill "$BACKENDD_PID" 2>/dev/null || true
+    [ -n "$WMHELPER_PID" ] && kill "$WMHELPER_PID" 2>/dev/null || true
+    [ -n "$WM_PID" ] && kill "$WM_PID" 2>/dev/null || true
+    [ -n "$SETTINGSD_PID" ] && kill "$SETTINGSD_PID" 2>/dev/null || true
+}
+trap cleanup INT TERM EXIT HUP
+
+wait_socket() {
+    i=0
+    while [ ! -S "$1" ] && [ "$i" -lt 60 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    [ -S "$1" ]
+}
+
+wait_wm() {
+    i=0
+    while [ "$i" -lt 60 ]; do
+        if command -v xprop >/dev/null 2>&1; then
+            if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id'; then
+                return 0
+            fi
+        else
+            sleep 0.8
+            return 0
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# 1) 窗口管理器（ok-de-wm）；默认关闭合成器，避免无 GLX 的 Xvfb / 远程环境失败。
+# 如需合成器可设置 OKDE_WM_ARGS="-c on".
+WM_ARGS="${OKDE_WM_ARGS:--c off}"
+# shellcheck disable=SC2086
+"$BINDIR/ok-de-wm" $WM_ARGS >"$LOG_DIR/ok-de-wm.log" 2>&1 &
+WM_PID=$!
+wait_wm || echo "ok-de-shell-session: warning: window manager did not register in time" >&2
+
+# 2) XSettings 守护进程
+"$BINDIR/ok-de-settingsd" -D >"$LOG_DIR/ok-de-settingsd.log" 2>&1 &
+SETTINGSD_PID=$!
+
+# 3) EWMH/X11 窗口辅助服务
+"$BINDIR/ok-de-wmhelper" --socket "$WM_SOCKET" >"$LOG_DIR/ok-de-wmhelper.log" 2>&1 &
+WMHELPER_PID=$!
+if ! wait_socket "$WM_SOCKET"; then
+    echo "ok-de-shell-session: wmhelper socket did not appear: $WM_SOCKET" >&2
+    exit 1
+fi
+
+# 4) 公共 C 后端
+"$BINDIR/ok-de-backendd" --socket "$SHELL_SOCKET" --wm-socket "$WM_SOCKET" \
+    --ui-dir "$UI_DIR" >"$LOG_DIR/ok-de-backendd.log" 2>&1 &
+BACKENDD_PID=$!
+if ! wait_socket "$SHELL_SOCKET"; then
+    echo "ok-de-shell-session: backend socket did not appear: $SHELL_SOCKET" >&2
+    exit 1
+fi
+
+# 5) C 宿主 + 已安装绑定的 Web 引擎（前台运行；shell 退出即结束会话）
+"$BINDIR/ok-de-shell" --config "$CONFIG" --engine-dir "$ENGINE_DIR" \
+    --ui-dir "$UI_DIR" --socket "$SHELL_SOCKET" >"$LOG_DIR/ok-de-shell.log" 2>&1 &
+SHELL_PID=$!
+wait "$SHELL_PID"
+RC=$?
+exit "$RC"
