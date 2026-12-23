@@ -33,6 +33,7 @@ ok-de 桌面环境：公共宿主和后端使用 C，桌面界面使用 HTML/CSS
 - UI 目录：相对安装前缀的 `share/ok-de/ui/`；页面通过 `okde-ui://<page>/index.html` 加载，适配器映射到该目录并阻止目录外导航。
 - 本地服务：`$XDG_RUNTIME_DIR/ok-de/backend.sock`（目录 0700、socket 0600、SO_PEERCRED 校验 UID）；帧格式为 4 字节大端长度 + JSON。
 - 原生桥：前端统一使用 `window.okde.call(method, params)` / `window.okde.on(event, cb)`；QtWebEngine 走 QWebChannel，QtWebKit 走注入 QObject，WebKitGTK 走 `webkit.messageHandlers`。
+- 桌面空白处和桌面图标支持右键菜单：打开终端、文件管理器、启动器、桌面设置，以及切换显示桌面图标；图标右键首项可直接打开对应应用。
 - 窗口关闭采用隐藏缓存（不销毁 WebEngine 页面），避免运行期销毁页面导致引擎 profile 释放顺序问题；会话退出时统一清理。
 - 窗口几何由 shell 维护，前端通过 `shell.moveSurface` / `shell.resizeSurface` / `shell.toggleMaximize` / `shell.getSurface` 这些本地 RPC 操作；关闭再打开保留上次位置和大小。
 - `settings.set` 成功后广播 `settings.changed`：shell 即时调整任务栏高度/位置及桌面 surface 几何，桌面页同步更新图标起点、图标尺寸、显示状态、壁纸与主题提示，公共脚本同步切换 `data-theme`；设置写入前由 backend 按类型/范围校验，非法值返回 `INVALID_PARAMS`。
