@@ -10,6 +10,7 @@ pthread_dep = dependency('threads')
 dl_dep = cc.find_library('dl', required: true)
 openssl_dep = dependency('openssl', required: false)
 util_dep = cc.find_library('util', required: false)
+zlib_dep = cc.find_library('z', required: true)
 inc = include_directories('.')
 
 okde_compat = static_library('okde_compat',
@@ -50,6 +51,12 @@ executable('ok-de-settingsd', 'x11/settingsd.c',
 
 executable('ok-de-session', 'x11/session.c',
   include_directories: inc,
+  install: true,
+  install_dir: get_option('bindir'))
+
+executable('ok-de-screenshot', 'x11/screenshot.c',
+  include_directories: inc,
+  dependencies: [x11_dep, zlib_dep],
   install: true,
   install_dir: get_option('bindir'))
 
@@ -111,6 +118,7 @@ okde_desktop_files = files(
   'data/applications/ok-de-games-doudizhu.desktop',
   'data/applications/ok-de-games-shark.desktop',
   'data/applications/ok-de-games-house.desktop',
+  'data/applications/ok-de-screenshot.desktop',
 )
 install_data(okde_desktop_files,
   install_dir: get_option('datadir') / 'applications')

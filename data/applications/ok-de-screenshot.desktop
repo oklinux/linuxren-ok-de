@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=截图
+Name[en]=Screenshot
+Comment=区域或全屏截图并保存为 PNG
+Exec=ok-de-screenshot
+Icon=camera-photo
+Terminal=false
+Categories=Graphics;Utility;
