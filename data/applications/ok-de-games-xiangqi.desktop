@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=象棋
+Name[en]=Chinese Chess
+Comment=中国象棋小游戏，支持人机与双人对弈
+Exec=ok-de-games-xiangqi
+Icon=applications-games
+Terminal=false
+Categories=Game;BoardGame;

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=围棋
+Name[en]=Go
+Comment=9 路围棋小游戏，支持人机与双人对弈
+Exec=ok-de-games-go
+Icon=applications-games
+Terminal=false
+Categories=Game;BoardGame;

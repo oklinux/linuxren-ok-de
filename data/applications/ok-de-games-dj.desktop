@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=打碟机
+Name[en]=DJ Deck
+Comment=双盘混音打碟小游戏
+Exec=ok-de-games-dj
+Icon=multimedia-audio-player
+Terminal=false
+Categories=Game;MusicGame;

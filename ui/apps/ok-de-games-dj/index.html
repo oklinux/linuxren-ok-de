@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de 打碟机</title>
+<link rel="stylesheet" href="common/okde.css">
+<link rel="stylesheet" href="common/apps.css">
+<style>
+  #dj-wrap { padding: 0; gap: 0; position: relative; background: #17181d; color: #eee; }
+  #dj-wrap .app-toolbar { background: #24262e; border-bottom: 1px solid #3a3d48; color: #ddd; }
+  #dj-wrap .app-hint { color: #cfd3df; }
+  #dj-stage { flex: 1 1 auto; display: flex; gap: 10px; padding: 12px; overflow: hidden; align-items: stretch; }
+  .deck { flex: 1 1 0; background: linear-gradient(160deg, #2b2e38, #1d1f26); border: 1px solid #414552; border-radius: 10px; padding: 10px; display: flex; flex-direction: column; min-width: 0; box-shadow: inset 0 0 18px rgba(0,0,0,.35); }
+  .deck-head { display: flex; justify-content: space-between; font-size: 12px; color: #ffd166; letter-spacing: .5px; }
+  .platter { position: relative; flex: 1 1 auto; display: flex; align-items: center; justify-content: center; min-height: 200px; }
+  .vinyl { width: 190px; height: 190px; border-radius: 50%; background: repeating-radial-gradient(circle at 50% 50%, #111 0 3px, #222 4px 6px, #151515 7px 9px); border: 3px solid #050505; box-shadow: 0 0 0 4px #3a3d48, 0 6px 18px rgba(0,0,0,.6); display: flex; align-items: center; justify-content: center; animation: dj-spin 2s linear infinite; animation-play-state: paused; }
+  .deck.playing .vinyl { animation-play-state: running; }
+  .deck.scratching .vinyl { animation-duration: .38s; animation-direction: reverse; animation-play-state: running; }
+  .vinyl .label { width: 70px; height: 70px; border-radius: 50%; background: radial-gradient(circle, #ff5d73, #b81d3a); border: 2px solid #f7d154; display: flex; align-items: center; justify-content: center; text-align: center; font-size: 12px; font-weight: bold; color: #fff; line-height: 1.1; }
+  #deckB .vinyl .label { background: radial-gradient(circle, #47c7ff, #1263a8); }
+  .tonearm { position: absolute; width: 6px; height: 105px; background: linear-gradient(#cfd3df, #6d7382); top: 18%; right: 15%; transform-origin: top center; transform: rotate(24deg); border-radius: 3px; box-shadow: 0 1px 4px #000; }
+  .tonearm::after { content: ""; position: absolute; left: -5px; bottom: -6px; width: 16px; height: 10px; background: #ffd166; border-radius: 3px; }
+  .deck-btns { display: flex; gap: 8px; margin: 6px 0 8px; }
+  .dj-btn { flex: 1; background: #3b4050; color: #f1f3f8; border: 1px solid #5a6073; border-radius: 6px; padding: 7px 6px; font-size: 12px; cursor: pointer; }
+  .dj-btn:hover { background: #4b5266; }
+  .dj-btn.play { background: #1c7c54; border-color: #2bb47c; }
+  .dj-btn.play.on { background: #b3261e; border-color: #ef5350; }
+  .dj-btn:active { transform: translateY(1px); }
+  .pad-label { font-size: 11px; color: #9aa1b4; margin-bottom: 4px; }
+  .pads { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  .pads button { padding: 8px 2px; background: linear-gradient(#4a5064, #2f3444); color: #fff; border: 1px solid #626a82; border-radius: 6px; font-size: 11px; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 3px; }
+  .pads button small { font-size: 9px; color: #ffd166; }
+  .pads button.hit { background: linear-gradient(#ffb703, #fb8500); color: #201500; transform: scale(.94); }
+  .mixer { flex: 0 0 200px; background: #20222a; border: 1px solid #414552; border-radius: 10px; padding: 12px 12px 10px; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .mix-title { font-size: 13px; letter-spacing: 3px; color: #ffd166; font-weight: bold; }
+  .vu { display: flex; gap: 8px; align-items: flex-end; height: 46px; margin-top: 2px; }
+  .vu-bar { width: 14px; height: 5%; background: linear-gradient(#ff5d73, #ffd166 55%, #43d17a); border-radius: 2px; transition: height .08s linear; }
+  .fader-block { width: 100%; font-size: 10px; color: #aeb4c5; display: flex; flex-direction: column; gap: 4px; }
+  .fader-block input { width: 100%; accent-color: #ffd166; }
+  .mix-status { font-size: 11px; color: #8fd3ff; text-align: center; min-height: 30px; line-height: 1.35; }
+  .combo { font-size: 15px; font-weight: bold; color: #ffd166; }
+  .meter { width: 100%; height: 8px; background: #121317; border-radius: 4px; overflow: hidden; border: 1px solid #3a3d48; }
+  #meterFill { height: 100%; width: 0%; background: linear-gradient(90deg, #2bb47c, #ffd166, #ff5d73); transition: width .2s; }
+  .mix-hint { font-size: 10px; color: #878ea2; line-height: 1.5; text-align: left; margin-top: 2px; }
+  .dj-win { position: absolute; inset: 0; background: rgba(0,0,0,.68); display: flex; align-items: center; justify-content: center; z-index: 20; }
+  .dj-win.hidden { display: none; }
+  .dj-win > div { background: #252832; border: 1px solid #ffd166; border-radius: 10px; padding: 24px 36px; text-align: center; box-shadow: 0 10px 30px #000; }
+  .dj-win h2 { margin: 0 0 8px; color: #ffd166; }
+  .dj-win p { margin: 0 0 16px; color: #d8dbe5; font-size: 13px; }
+  .dj-win .app-btn { background: #ffd166; color: #17181d; border: 1px solid #ffd166; }
+  @keyframes dj-spin { from { transform: rotate(0); } to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title">打碟机</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body" id="dj-wrap">
+    <div class="app-toolbar">
+      <button class="app-btn primary" id="btn-start">开始演出</button>
+      <button class="app-btn" id="btn-sync">对齐节拍</button>
+      <button class="app-btn" id="btn-reset">重置</button>
+      <span class="spacer"></span>
+      <span id="status" class="app-hint">点击「开始演出」启动双盘混音</span>
+      <span class="spacer"></span>
+      <span id="score" class="app-hint">得分 0 / 100</span>
+    </div>
+    <div id="dj-stage">
+      <div class="deck" id="deckA">
+        <div class="deck-head"><span>DECK A · 霓虹主拍</span><span>120 BPM</span></div>
+        <div class="platter"><div class="vinyl" id="vinylA"><div class="label">OK<br>DE</div></div><div class="tonearm"></div></div>
+        <div class="deck-btns">
+          <button id="playA" class="dj-btn play" data-deck="A">▶ 播放</button>
+          <button id="scratchA" class="dj-btn" data-scratch="A">搓碟</button>
+        </div>
+        <div class="pad-label">采样垫 A（键盘 A S D F）</div>
+        <div class="pads" id="padsA">
+          <button data-pad="A0">底鼓<small>A</small></button>
+          <button data-pad="A1">军鼓<small>S</small></button>
+          <button data-pad="A2">踩镲<small>D</small></button>
+          <button data-pad="A3">拍手<small>F</small></button>
+        </div>
+      </div>
+      <div class="mixer">
+        <div class="mix-title">MIXER</div>
+        <div class="vu"><div id="vuL" class="vu-bar"></div><div id="vuR" class="vu-bar"></div></div>
+        <div class="fader-block"><label>交叉推子：A ← → B</label><input id="xfader" type="range" min="0" max="100" value="50"></div>
+        <div class="fader-block"><label>主音量</label><input id="master" type="range" min="0" max="100" value="80"></div>
+        <div class="mix-status" id="mixStatus">未开始</div>
+        <div class="combo" id="combo">连击 0</div>
+        <div class="meter"><div id="meterFill"></div></div>
+        <div class="mix-hint">双盘同步播放、交叉推子保持居中时，每拍自动加分。踩拍触发采样垫或搓碟可加分并累积连击；乱按会断连击。</div>
+      </div>
+      <div class="deck" id="deckB">
+        <div class="deck-head"><span>DECK B · 低音副拍</span><span>120 BPM</span></div>
+        <div class="platter"><div class="vinyl" id="vinylB"><div class="label">OK<br>DE</div></div><div class="tonearm"></div></div>
+        <div class="deck-btns">
+          <button id="playB" class="dj-btn play" data-deck="B">▶ 播放</button>
+          <button id="scratchB" class="dj-btn" data-scratch="B">搓碟</button>
+        </div>
+        <div class="pad-label">采样垫 B（键盘 G H J K）</div>
+        <div class="pads" id="padsB">
+          <button data-pad="B0">底鼓<small>G</small></button>
+          <button data-pad="B1">军鼓<small>H</small></button>
+          <button data-pad="B2">踩镲<small>J</small></button>
+          <button data-pad="B3">拍手<small>K</small></button>
+        </div>
+      </div>
+    </div>
+    <div id="winLayer" class="dj-win hidden">
+      <div>
+        <h2>演出成功！</h2>
+        <p id="winText">混音得分达到 100</p>
+        <button id="btn-again" class="app-btn primary">再来一次</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="common/okde.js"></script>
+<script src="dj.js"></script>
+</body>
+</html>

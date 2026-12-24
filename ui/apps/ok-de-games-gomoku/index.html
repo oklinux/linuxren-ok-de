@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de 五子棋</title>
+<link rel="stylesheet" href="common/okde.css">
+<link rel="stylesheet" href="common/apps.css">
+<style>
+  #wrap { padding: 0; gap: 0; position: relative; background: #e8e4da; }
+  #stage { flex: 1 1 auto; display: flex; align-items: center; justify-content: center; overflow: hidden; padding: 8px; }
+  #board { background: #d9b56b; border: 1px solid #7a5a25; box-shadow: 2px 2px 6px rgba(0,0,0,.25); display: block; cursor: pointer; }
+  #status { min-width: 160px; text-align: center; font-weight: bold; color: #1f4f86; }
+  #score { min-width: 90px; text-align: right; }
+  .app-toolbar select { min-width: 86px; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title">五子棋</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body" id="wrap">
+    <div class="app-toolbar">
+      <button class="app-btn primary" id="btn-new">重新开始</button>
+      <button class="app-btn" id="btn-undo">悔棋</button>
+      <select class="app-select" id="mode">
+        <option value="ai">人机对战（执黑）</option>
+        <option value="two">双人对战</option>
+      </select>
+      <span class="spacer"></span>
+      <span id="status" class="app-hint">黑棋先行</span>
+      <span class="spacer"></span>
+      <span id="score" class="app-hint">黑 0 : 0 白</span>
+    </div>
+    <div id="stage"><canvas id="board" width="540" height="540"></canvas></div>
+  </div>
+</div>
+<script src="common/okde.js"></script>
+<script src="gomoku.js"></script>
+</body>
+</html>

@@ -236,6 +236,10 @@ QString surfaceTitle(const char *kind)
     if (strcmp(kind, "ok-de-games-doudizhu") == 0) return QStringLiteral("ok-de 斗地主");
     if (strcmp(kind, "ok-de-games-shark") == 0) return QStringLiteral("ok-de 大鲨鱼");
     if (strcmp(kind, "ok-de-games-house") == 0) return QStringLiteral("ok-de 拆房子");
+    if (strcmp(kind, "ok-de-games-go") == 0) return QStringLiteral("ok-de 围棋");
+    if (strcmp(kind, "ok-de-games-xiangqi") == 0) return QStringLiteral("ok-de 象棋");
+    if (strcmp(kind, "ok-de-games-gomoku") == 0) return QStringLiteral("ok-de 五子棋");
+    if (strcmp(kind, "ok-de-games-dj") == 0) return QStringLiteral("ok-de 打碟机");
     if (kind && *kind) return QString::fromUtf8(kind);
     return QStringLiteral("ok-de");
 }

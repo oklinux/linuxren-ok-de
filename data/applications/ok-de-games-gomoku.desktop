@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=五子棋
+Name[en]=Gomoku
+Comment=15 路五子棋小游戏，支持人机与双人对弈
+Exec=ok-de-games-gomoku
+Icon=applications-games
+Terminal=false
+Categories=Game;BoardGame;
