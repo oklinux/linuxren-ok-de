@@ -8,7 +8,7 @@ ok-de 桌面环境：公共宿主和后端使用 C，桌面界面使用 HTML/CSS
 
 | 组件 | 语言 | 说明 |
 |---|---|---|
-| `ok-de-wm` | C | 纯 Xlib 窗口管理器；EWMH 根属性、标题栏框架、移动/缩放/最大化/最小化/恢复/工作区/焦点/关闭 |
+| `ok-de-wm` | C | 纯 Xlib 窗口管理器；EWMH 根属性、标题栏框架、移动/缩放/边缘吸附平铺/最大化/全屏/阴影/最小化/恢复/工作区/Alt+Tab 切换/键盘快捷键/焦点/关闭，支持停靠栏 strut 工作区 |
 | `ok-de-settingsd` | C | 纯 Xlib XSETTINGS 守护进程，设置 XSETTINGS 与 Xft 资源属性 |
 | `ok-de-wmhelper` | C | Xlib + EWMH + Xrandr 窗口/工作区/显示器辅助服务 |
 | `ok-de-backendd` | C | Unix socket JSON-RPC 后端；设置、应用、文件、PTY、会话接口 |
