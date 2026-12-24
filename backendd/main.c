@@ -29,6 +29,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <linux/cdrom.h>
+#include <X11/Xlib.h>
 
 #include "../common/okde_rpc.h"
 
@@ -2511,6 +2512,633 @@ static json_object *burn_status(void)
     return res;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Screen recording                                                   */
+/* ------------------------------------------------------------------ */
+
+struct record_job {
+    int active;
+    int stopping;
+    pid_t pid;
+    unsigned long seq;
+    char job_id[48];
+    char mode[16];
+    char display[128];
+    int x, y, w, h, fps, draw_mouse;
+    char *output;
+    char *log_path;
+    time_t started_at;
+    time_t stopped_at;
+    char state[24];
+    char last_message[512];
+    long long final_size;
+};
+
+static struct record_job g_record = {0};
+static pthread_mutex_t g_record_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int record_screen_size(int *w, int *h)
+{
+    Display *dpy = XOpenDisplay(NULL);
+    if (!dpy) return -1;
+    int s = DefaultScreen(dpy);
+    *w = DisplayWidth(dpy, s);
+    *h = DisplayHeight(dpy, s);
+    XCloseDisplay(dpy);
+    return 0;
+}
+
+static void record_grab_input(const char *display, int x, int y, char *out, size_t outsz)
+{
+    char disp[120];
+    g_strlcpy(disp, (display && *display) ? display : ":0", sizeof(disp));
+    const char *colon = strrchr(disp, ':');
+    if (colon && !strchr(colon, '.')) {
+        size_t len = strlen(disp);
+        if (len + 2 < sizeof(disp)) {
+            disp[len] = '.';
+            disp[len + 1] = '0';
+            disp[len + 2] = '\0';
+        }
+    }
+    snprintf(out, outsz, "%s+%d,%d", disp, x, y);
+}
+
+static char *record_timestamp(void)
+{
+    time_t now = time(NULL);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    return g_strdup_printf("%04d%02d%02d-%02d%02d%02d",
+                           tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                           tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+}
+
+static char *record_default_dir(void)
+{
+    const char *home = g_getenv("HOME");
+    if (!home || !*home) home = "/tmp";
+    char *videos = g_strdup_printf("%s/Videos", home);
+    if (access(videos, F_OK) != 0) mkdir(videos, 0755);
+    if (access(videos, W_OK) == 0) return videos;
+    g_free(videos);
+    return g_strdup(home);
+}
+
+static char *record_unique_path(const char *path)
+{
+    if (!path || access(path, F_OK) != 0) return g_strdup(path ? path : "");
+    size_t len = strlen(path);
+    size_t base_len = len;
+    if (len >= 4 && g_ascii_strcasecmp(path + len - 4, ".mp4") == 0) base_len = len - 4;
+    for (int i = 1; i < 1000; i++) {
+        char *cand = g_strdup_printf("%.*s-%d.mp4", (int)base_len, path, i);
+        if (access(cand, F_OK) != 0) return cand;
+        g_free(cand);
+    }
+    char *ts = record_timestamp();
+    char *cand = g_strdup_printf("%.*s-%s.mp4", (int)base_len, path, ts);
+    g_free(ts);
+    return cand;
+}
+
+static char *record_resolve_output(const char *raw, char **err_code, char **err_msg)
+{
+    char *dir = record_default_dir();
+    char *ts = record_timestamp();
+    char *defname = g_strdup_printf("ok-de-record-%s.mp4", ts);
+    char *path = NULL;
+
+    if (!raw || !*raw) {
+        path = g_strdup_printf("%s/%s", dir, defname);
+    } else {
+        if (!path_allowed(raw)) {
+            set_error(err_code, err_msg, "AUTH_DENIED", "保存路径不在允许范围内");
+            g_free(dir); g_free(ts); g_free(defname);
+            return NULL;
+        }
+        struct stat st;
+        if (stat(raw, &st) == 0 && S_ISDIR(st.st_mode)) {
+            path = g_strdup_printf("%s/%s", raw, defname);
+        } else {
+            size_t len = strlen(raw);
+            if (len > 0 && raw[len - 1] == '/') {
+                path = g_strdup_printf("%s%s", raw, defname);
+            } else {
+                path = g_strdup(raw);
+                size_t plen = strlen(path);
+                if (plen < 4 || g_ascii_strcasecmp(path + plen - 4, ".mp4") != 0) {
+                    char *tmp = g_strdup_printf("%s.mp4", path);
+                    g_free(path);
+                    path = tmp;
+                }
+            }
+        }
+        if (!path_allowed(path)) {
+            set_error(err_code, err_msg, "AUTH_DENIED", "保存路径不在允许范围内");
+            g_free(path); g_free(dir); g_free(ts); g_free(defname);
+            return NULL;
+        }
+        char *parent = g_path_get_dirname(path);
+        struct stat pst;
+        if (stat(parent, &pst) != 0 || !S_ISDIR(pst.st_mode)) {
+            set_error(err_code, err_msg, "NOT_FOUND", "保存目录不存在");
+            g_free(parent); g_free(path); g_free(dir); g_free(ts); g_free(defname);
+            return NULL;
+        }
+        if (access(parent, W_OK) != 0) {
+            set_error(err_code, err_msg, "AUTH_DENIED", "保存目录不可写");
+            g_free(parent); g_free(path); g_free(dir); g_free(ts); g_free(defname);
+            return NULL;
+        }
+        g_free(parent);
+    }
+    char *unique = record_unique_path(path);
+    g_free(path);
+    g_free(dir);
+    g_free(ts);
+    g_free(defname);
+    return unique;
+}
+
+static void record_log_tail(const char *path, char *out, size_t outsz)
+{
+    if (!out || outsz == 0) return;
+    out[0] = '\0';
+    if (!path || !*path) return;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return; }
+    long sz = ftell(f);
+    if (sz <= 0) { fclose(f); return; }
+    long start = sz > 4096 ? sz - 4096 : 0;
+    fseek(f, start, SEEK_SET);
+    char buf[4097];
+    size_t n = fread(buf, 1, 4096, f);
+    fclose(f);
+    buf[n] = '\0';
+    char *end = buf + n;
+    while (end > buf && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t'))
+        *--end = '\0';
+    if (end == buf) return;
+    char *line = end;
+    while (line > buf && line[-1] != '\n') line--;
+    size_t ll = strlen(line);
+    while (ll > 0 && (line[ll - 1] == '\r' || line[ll - 1] == ' ' || line[ll - 1] == '\t'))
+        line[--ll] = '\0';
+    g_strlcpy(out, line, outsz);
+}
+
+static void record_emit(const char *job_id, const char *state, const char *message, long long size)
+{
+    json_object *p = json_object_new_object();
+    json_object_object_add(p, "jobId", json_object_new_string(job_id ? job_id : ""));
+    json_object_object_add(p, "state", json_object_new_string(state ? state : ""));
+    if (message) json_object_object_add(p, "message", json_object_new_string(message));
+    if (size >= 0) json_object_object_add(p, "fileSize", json_object_new_int64((int64_t)size));
+    broadcast_event("record.event", p);
+}
+
+static gpointer record_monitor_thread(gpointer data)
+{
+    (void)data;
+    char id[48];
+    char *log_path = NULL, *output = NULL;
+    pid_t pid;
+    pthread_mutex_lock(&g_record_mu);
+    g_strlcpy(id, g_record.job_id, sizeof(id));
+    pid = g_record.pid;
+    log_path = g_record.log_path ? g_strdup(g_record.log_path) : NULL;
+    output = g_record.output ? g_strdup(g_record.output) : NULL;
+    pthread_mutex_unlock(&g_record_mu);
+
+    int status = 0;
+    pid_t w;
+    do { w = waitpid(pid, &status, 0); } while (w < 0 && errno == EINTR);
+
+    int stopping;
+    pthread_mutex_lock(&g_record_mu);
+    stopping = g_record.stopping;
+    g_record.active = 0;
+    g_record.pid = 0;
+    g_record.stopping = 0;
+    g_record.stopped_at = time(NULL);
+    pthread_mutex_unlock(&g_record_mu);
+
+    char tail[400];
+    record_log_tail(log_path, tail, sizeof(tail));
+    long long fsize = 0;
+    struct stat st;
+    if (output && stat(output, &st) == 0) fsize = (long long)st.st_size;
+
+    const char *state;
+    char msg[700];
+    int exited_ok = (w == pid && WIFEXITED(status));
+    if (stopping) {
+        if (exited_ok && fsize > 0) {
+            state = "done";
+            snprintf(msg, sizeof(msg), "录制完成：%s", output ? output : "");
+        } else {
+            state = "failed";
+            snprintf(msg, sizeof(msg), "录制结束但未生成有效文件%s%s",
+                     tail[0] ? "：" : "", tail);
+        }
+    } else if (exited_ok && WEXITSTATUS(status) == 0 && fsize > 0) {
+        state = "done";
+        snprintf(msg, sizeof(msg), "录制完成：%s", output ? output : "");
+    } else {
+        state = "failed";
+        snprintf(msg, sizeof(msg), "录制异常结束%s%s", tail[0] ? "：" : "", tail);
+    }
+
+    pthread_mutex_lock(&g_record_mu);
+    g_strlcpy(g_record.state, state, sizeof(g_record.state));
+    g_strlcpy(g_record.last_message, msg, sizeof(g_record.last_message));
+    g_record.final_size = fsize;
+    pthread_mutex_unlock(&g_record_mu);
+
+    if (log_path) unlink(log_path);
+    record_emit(id, state, msg, fsize);
+    g_free(log_path);
+    g_free(output);
+    return NULL;
+}
+
+static json_object *record_info(void)
+{
+    json_object *res = json_object_new_object();
+    char *ff = burn_find_program("ffmpeg");
+    json_object_object_add(res, "hasFfmpeg", json_object_new_boolean(ff != NULL));
+    json_object_object_add(res, "ffmpegPath", json_object_new_string(ff ? ff : ""));
+    g_free(ff);
+    const char *disp = g_getenv("DISPLAY");
+    json_object_object_add(res, "display", json_object_new_string(disp ? disp : ""));
+    int sw = 0, sh = 0;
+    int ok = record_screen_size(&sw, &sh) == 0;
+    json_object_object_add(res, "screenOk", json_object_new_boolean(ok));
+    json_object_object_add(res, "screenWidth", json_object_new_int(sw));
+    json_object_object_add(res, "screenHeight", json_object_new_int(sh));
+    const char *home = g_getenv("HOME");
+    if (!home || !*home) home = "/tmp";
+    char *dir = g_strdup_printf("%s/Videos", home);
+    json_object_object_add(res, "videosDir", json_object_new_string(dir));
+    g_free(dir);
+    return res;
+}
+
+static json_object *record_status(void)
+{
+    json_object *res = json_object_new_object();
+    pthread_mutex_lock(&g_record_mu);
+    json_object_object_add(res, "active", json_object_new_boolean(g_record.active));
+    json_object_object_add(res, "stopping", json_object_new_boolean(g_record.stopping));
+    json_object_object_add(res, "jobId", json_object_new_string(g_record.job_id));
+    json_object_object_add(res, "state", json_object_new_string(g_record.state));
+    json_object_object_add(res, "message", json_object_new_string(g_record.last_message));
+    json_object_object_add(res, "mode", json_object_new_string(g_record.mode));
+    json_object_object_add(res, "x", json_object_new_int(g_record.x));
+    json_object_object_add(res, "y", json_object_new_int(g_record.y));
+    json_object_object_add(res, "width", json_object_new_int(g_record.w));
+    json_object_object_add(res, "height", json_object_new_int(g_record.h));
+    json_object_object_add(res, "fps", json_object_new_int(g_record.fps));
+    json_object_object_add(res, "drawMouse", json_object_new_boolean(g_record.draw_mouse));
+    json_object_object_add(res, "outputPath", json_object_new_string(g_record.output ? g_record.output : ""));
+    json_object_object_add(res, "startedAt", json_object_new_int64((int64_t)g_record.started_at));
+    json_object_object_add(res, "fileSize", json_object_new_int64(g_record.final_size));
+    int elapsed = 0;
+    if (g_record.started_at > 0) {
+        time_t end = g_record.active ? time(NULL) : (g_record.stopped_at ? g_record.stopped_at : time(NULL));
+        elapsed = (int)(end - g_record.started_at);
+        if (elapsed < 0) elapsed = 0;
+    }
+    json_object_object_add(res, "elapsed", json_object_new_int(elapsed));
+    pthread_mutex_unlock(&g_record_mu);
+    return res;
+}
+
+static json_object *record_start(json_object *params, char **err_code, char **err_msg)
+{
+    pthread_mutex_lock(&g_record_mu);
+    int already = g_record.active;
+    pthread_mutex_unlock(&g_record_mu);
+    if (already) {
+        set_error(err_code, err_msg, "BUSY", "已有录制任务正在进行");
+        return NULL;
+    }
+
+    const char *mode = param_str(params, "mode");
+    if (!mode || !*mode) mode = "full";
+    if (strcmp(mode, "full") != 0 && strcmp(mode, "region") != 0) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "mode 只能是 full 或 region");
+        return NULL;
+    }
+    int sw = 0, sh = 0;
+    if (record_screen_size(&sw, &sh) != 0) {
+        set_error(err_code, err_msg, "NO_DISPLAY", "无法连接 X 显示器");
+        return NULL;
+    }
+    int x = 0, y = 0, w = sw, h = sh;
+    if (strcmp(mode, "region") == 0) {
+        x = param_int(params, "x", -1);
+        y = param_int(params, "y", -1);
+        w = param_int(params, "width", 0);
+        h = param_int(params, "height", 0);
+        if (x < 0 || y < 0 || w < 2 || h < 2 || x + w > sw || y + h > sh) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "无效的录制区域");
+            return NULL;
+        }
+        w &= ~1;
+        h &= ~1;
+        if (w < 2 || h < 2) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "无效的录制区域");
+            return NULL;
+        }
+    }
+    int fps = param_int(params, "fps", 24);
+    if (fps < 5) fps = 5;
+    if (fps > 60) fps = 60;
+    int draw_mouse = param_bool(params, "drawMouse", TRUE) ? 1 : 0;
+    const char *rawpath = param_str(params, "path");
+    char *output = record_resolve_output(rawpath, err_code, err_msg);
+    if (!output) return NULL;
+    char *ff = burn_find_program("ffmpeg");
+    if (!ff) {
+        set_error(err_code, err_msg, "NO_FFMPEG", "未找到 ffmpeg，请安装 ffmpeg");
+        g_free(output);
+        return NULL;
+    }
+    const char *disp = g_getenv("DISPLAY");
+    if (!disp || !*disp) disp = ":0";
+    char input[256], fpsarg[16], sizearg[32];
+    record_grab_input(disp, x, y, input, sizeof(input));
+    snprintf(fpsarg, sizeof(fpsarg), "%d", fps);
+    snprintf(sizearg, sizeof(sizearg), "%dx%d", w, h);
+    char *argv[32];
+    int ac = 0;
+    argv[ac++] = ff;
+    argv[ac++] = (char *)"-hide_banner";
+    argv[ac++] = (char *)"-loglevel";
+    argv[ac++] = (char *)"info";
+    argv[ac++] = (char *)"-nostdin";
+    argv[ac++] = (char *)"-y";
+    argv[ac++] = (char *)"-f";
+    argv[ac++] = (char *)"x11grab";
+    argv[ac++] = (char *)"-draw_mouse";
+    argv[ac++] = (char *)(draw_mouse ? "1" : "0");
+    argv[ac++] = (char *)"-framerate";
+    argv[ac++] = fpsarg;
+    argv[ac++] = (char *)"-video_size";
+    argv[ac++] = sizearg;
+    argv[ac++] = (char *)"-i";
+    argv[ac++] = input;
+    argv[ac++] = (char *)"-vf";
+    argv[ac++] = (char *)"pad=ceil(iw/2)*2:ceil(ih/2)*2";
+    argv[ac++] = (char *)"-an";
+    argv[ac++] = (char *)"-c:v";
+    argv[ac++] = (char *)"libx264";
+    argv[ac++] = (char *)"-preset";
+    argv[ac++] = (char *)"veryfast";
+    argv[ac++] = (char *)"-crf";
+    argv[ac++] = (char *)"23";
+    argv[ac++] = (char *)"-pix_fmt";
+    argv[ac++] = (char *)"yuv420p";
+    argv[ac++] = (char *)"-movflags";
+    argv[ac++] = (char *)"+faststart";
+    argv[ac++] = output;
+    argv[ac] = NULL;
+
+    char jobid[48];
+    char *logpath = NULL;
+    pthread_mutex_lock(&g_record_mu);
+    if (g_record.active) {
+        pthread_mutex_unlock(&g_record_mu);
+        set_error(err_code, err_msg, "BUSY", "已有录制任务正在进行");
+        g_free(output); g_free(ff);
+        return NULL;
+    }
+    g_record.seq++;
+    snprintf(g_record.job_id, sizeof(g_record.job_id), "record-%lu-%ld", g_record.seq, (long)time(NULL));
+    g_strlcpy(jobid, g_record.job_id, sizeof(jobid));
+    g_strlcpy(g_record.mode, mode, sizeof(g_record.mode));
+    g_strlcpy(g_record.display, disp, sizeof(g_record.display));
+    g_record.x = x; g_record.y = y; g_record.w = w; g_record.h = h;
+    g_record.fps = fps;
+    g_record.draw_mouse = draw_mouse;
+    g_free(g_record.output); g_record.output = g_strdup(output);
+    g_free(g_record.log_path);
+    g_record.log_path = g_strdup_printf("/tmp/ok-de-record-%d-%lu.log", (int)getpid(), g_record.seq);
+    logpath = g_strdup(g_record.log_path);
+    g_record.started_at = time(NULL);
+    g_record.stopped_at = 0;
+    g_record.final_size = 0;
+    g_record.active = 1;
+    g_record.stopping = 0;
+    g_record.pid = 0;
+    g_strlcpy(g_record.state, "starting", sizeof(g_record.state));
+    g_strlcpy(g_record.last_message, "正在启动录制...", sizeof(g_record.last_message));
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        g_record.active = 0;
+        g_strlcpy(g_record.state, "failed", sizeof(g_record.state));
+        g_strlcpy(g_record.last_message, "无法启动 ffmpeg 进程", sizeof(g_record.last_message));
+        pthread_mutex_unlock(&g_record_mu);
+        set_error(err_code, err_msg, "FORK_FAILED", "无法启动 ffmpeg 进程");
+        g_free(logpath); g_free(output); g_free(ff);
+        return NULL;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        int fd = open(logpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            dup2(fd, STDOUT_FILENO);
+            dup2(fd, STDERR_FILENO);
+            if (fd > 2) close(fd);
+        }
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            if (dn > 2) close(dn);
+        }
+        char **envp = burn_child_env();
+        execve(ff, argv, envp ? envp : environ);
+        _exit(127);
+    }
+    g_record.pid = pid;
+    g_strlcpy(g_record.state, "recording", sizeof(g_record.state));
+    g_strlcpy(g_record.last_message, "正在录制...", sizeof(g_record.last_message));
+    time_t started_at = g_record.started_at;
+    pthread_mutex_unlock(&g_record_mu);
+
+    GThread *th = g_thread_new("okde-record", record_monitor_thread, NULL);
+    g_thread_unref(th);
+    g_free(logpath);
+    g_free(ff);
+
+    record_emit(jobid, "recording", "正在录制...", -1);
+    json_object *res = json_object_new_object();
+    json_object_object_add(res, "jobId", json_object_new_string(jobid));
+    json_object_object_add(res, "outputPath", json_object_new_string(output));
+    json_object_object_add(res, "mode", json_object_new_string(mode));
+    json_object_object_add(res, "x", json_object_new_int(x));
+    json_object_object_add(res, "y", json_object_new_int(y));
+    json_object_object_add(res, "width", json_object_new_int(w));
+    json_object_object_add(res, "height", json_object_new_int(h));
+    json_object_object_add(res, "fps", json_object_new_int(fps));
+    json_object_object_add(res, "drawMouse", json_object_new_boolean(draw_mouse));
+    json_object_object_add(res, "startedAt", json_object_new_int64((int64_t)started_at));
+    json_object_object_add(res, "state", json_object_new_string("recording"));
+    g_free(output);
+    return res;
+}
+
+static json_object *record_stop(void)
+{
+    pthread_mutex_lock(&g_record_mu);
+    int active = g_record.active;
+    int stopping = g_record.stopping;
+    pid_t pid = active ? g_record.pid : 0;
+    char id[48];
+    g_strlcpy(id, g_record.job_id, sizeof(id));
+    char *out = g_strdup(g_record.output ? g_record.output : "");
+    if (active && !stopping) {
+        g_record.stopping = 1;
+        g_strlcpy(g_record.state, "stopping", sizeof(g_record.state));
+        g_strlcpy(g_record.last_message, "正在停止并保存视频...", sizeof(g_record.last_message));
+    }
+    pthread_mutex_unlock(&g_record_mu);
+
+    json_object *res = json_object_new_object();
+    if (!active) {
+        json_object_object_add(res, "stopping", json_object_new_boolean(0));
+        g_free(out);
+        return res;
+    }
+    if (!stopping) {
+        if (pid > 0) kill(pid, SIGINT);
+        record_emit(id, "stopping", "正在停止并保存视频...", -1);
+    }
+    json_object_object_add(res, "stopping", json_object_new_boolean(1));
+    json_object_object_add(res, "jobId", json_object_new_string(id));
+    json_object_object_add(res, "outputPath", json_object_new_string(out));
+    g_free(out);
+    return res;
+}
+
+static char *record_screenshot_bin(void)
+{
+    char exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        exe[n] = '\0';
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = '\0';
+            char *cand = g_strdup_printf("%s/ok-de-screenshot", exe);
+            if (access(cand, X_OK) == 0) return cand;
+            g_free(cand);
+        }
+    }
+    return burn_find_program("ok-de-screenshot");
+}
+
+static json_object *record_pick_region(char **err_code, char **err_msg)
+{
+    pthread_mutex_lock(&g_record_mu);
+    int active = g_record.active;
+    pthread_mutex_unlock(&g_record_mu);
+    if (active) {
+        set_error(err_code, err_msg, "BUSY", "录制中不能更改区域");
+        return NULL;
+    }
+    char *bin = record_screenshot_bin();
+    if (!bin) {
+        set_error(err_code, err_msg, "NOT_FOUND", "未找到区域选择组件 ok-de-screenshot");
+        return NULL;
+    }
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        set_error(err_code, err_msg, "PIPE_FAILED", strerror(errno));
+        g_free(bin);
+        return NULL;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]); close(pfd[1]);
+        set_error(err_code, err_msg, "FORK_FAILED", "无法启动区域选择");
+        g_free(bin);
+        return NULL;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[1]);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            if (dn > 2) close(dn);
+        }
+        char *argv[] = { bin, (char *)"--geometry", NULL };
+        char **envp = burn_child_env();
+        execve(bin, argv, envp ? envp : environ);
+        _exit(127);
+    }
+    close(pfd[1]);
+    char buf[256];
+    size_t total = 0;
+    while (total + 1 < sizeof(buf)) {
+        ssize_t r = read(pfd[0], buf + total, sizeof(buf) - 1 - total);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        total += (size_t)r;
+    }
+    close(pfd[0]);
+    buf[total] = '\0';
+    int status = 0;
+    pid_t w;
+    do { w = waitpid(pid, &status, 0); } while (w < 0 && errno == EINTR);
+    g_free(bin);
+
+    json_object *res = json_object_new_object();
+    if (w == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        int x = 0, y = 0, rw = 0, rh = 0;
+        if (sscanf(buf, "%d %d %d %d", &x, &y, &rw, &rh) == 4) {
+            rw &= ~1;
+            rh &= ~1;
+        }
+        if (rw > 1 && rh > 1) {
+            json_object_object_add(res, "canceled", json_object_new_boolean(0));
+            json_object_object_add(res, "x", json_object_new_int(x));
+            json_object_object_add(res, "y", json_object_new_int(y));
+            json_object_object_add(res, "width", json_object_new_int(rw));
+            json_object_object_add(res, "height", json_object_new_int(rh));
+            return res;
+        }
+        json_object_put(res);
+        set_error(err_code, err_msg, "REGION_FAILED", "区域选择结果无效");
+        return NULL;
+    }
+    if (w == pid && WIFEXITED(status) && WEXITSTATUS(status) == 2) {
+        json_object_object_add(res, "canceled", json_object_new_boolean(1));
+        return res;
+    }
+    json_object_put(res);
+    set_error(err_code, err_msg, "REGION_FAILED", "区域选择失败");
+    return NULL;
+}
+
+static void record_shutdown(void)
+{
+    pthread_mutex_lock(&g_record_mu);
+    pid_t pid = g_record.active ? g_record.pid : 0;
+    pthread_mutex_unlock(&g_record_mu);
+    if (pid > 0) kill(pid, SIGINT);
+}
+
 /* ------------------------------------------------------------------ */
 /* Request dispatch                                                   */
 /* ------------------------------------------------------------------ */
@@ -2643,6 +3271,11 @@ static json_object *dispatch(const char *method, json_object *params,
     if (strcmp(method, "burn.devices") == 0) return burn_devices();
     if (strcmp(method, "burn.status") == 0) return burn_status();
     if (strcmp(method, "burn.start") == 0) return burn_start(params, err_code, err_msg);
+    if (strcmp(method, "record.info") == 0) return record_info();
+    if (strcmp(method, "record.status") == 0) return record_status();
+    if (strcmp(method, "record.start") == 0) return record_start(params, err_code, err_msg);
+    if (strcmp(method, "record.stop") == 0) return record_stop();
+    if (strcmp(method, "record.pickRegion") == 0) return record_pick_region(err_code, err_msg);
     if (strcmp(method, "burn.erase") == 0) return burn_erase(params, err_code, err_msg);
     if (strcmp(method, "burn.cancel") == 0) return burn_cancel();
 
@@ -2865,6 +3498,7 @@ int main(int argc, char **argv)
         g_thread_unref(th);
     }
 
+    record_shutdown();
     close(srv);
     unlink(g_socket_path);
     g_free(g_socket_path);

@@ -21,7 +21,7 @@ okde_compat_dep = declare_dependency(link_with: okde_compat)
 
 executable('ok-de-backendd', 'backendd/main.c',
   include_directories: inc,
-  dependencies: [okde_compat_dep, pthread_dep, util_dep],
+  dependencies: [okde_compat_dep, pthread_dep, util_dep, x11_dep],
   install: true,
   install_dir: get_option('bindir'))
 
@@ -72,7 +72,7 @@ install_subdir('ui', install_dir: get_option('datadir') / 'ok-de')
 okde_apps = [
   'ok-de-settings', 'ok-de-editor', 'ok-de-browser', 'ok-de-calculator',
   'ok-de-calendar', 'ok-de-video', 'ok-de-music', 'ok-de-mail', 'ok-de-paint',
-  'ok-de-burn', 'ok-de-games-doudizhu', 'ok-de-games-shark', 'ok-de-games-house',
+  'ok-de-burn', 'ok-de-screenrecord', 'ok-de-games-doudizhu', 'ok-de-games-shark', 'ok-de-games-house',
 ]
 
 okde_common_ui = files(
@@ -120,6 +120,7 @@ okde_desktop_files = files(
   'data/applications/ok-de-games-house.desktop',
   'data/applications/ok-de-screenshot.desktop',
   'data/applications/ok-de-burn.desktop',
+  'data/applications/ok-de-screenrecord.desktop',
 )
 install_data(okde_desktop_files,
   install_dir: get_option('datadir') / 'applications')

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=录屏
+Name[en]=Screen Recorder
+Comment=录制全屏或区域屏幕视频并保存为 MP4
+Exec=ok-de-screenrecord
+Icon=media-record
+Terminal=false
+Categories=AudioVideo;Recorder;Utility;

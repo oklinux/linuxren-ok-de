@@ -265,7 +265,7 @@ static int capture_full(Display *dpy, const char *out_opt, int delay_sec)
     return 0;
 }
 
-static int capture_region(Display *dpy, const char *out_opt, int delay_sec)
+static int capture_region(Display *dpy, const char *out_opt, int delay_sec, int geometry_only)
 {
     int screen = DefaultScreen(dpy);
     Window root = DefaultRootWindow(dpy);
@@ -365,6 +365,12 @@ static int capture_region(Display *dpy, const char *out_opt, int delay_sec)
             if (rw >= 2 && rh >= 2 && rx < w && ry < h) {
                 if (rx + rw > w) rw = w - rx;
                 if (ry + rh > h) rh = h - ry;
+                if (geometry_only) {
+                    printf("%d %d %d %d\n", rx, ry, rw, rh);
+                    fflush(stdout);
+                    result = 0;
+                    break;
+                }
                 saved_path = out_opt ? strdup(out_opt) : make_default_path();
                 if (saved_path && write_png_region(saved_path, shot, rx, ry, rw, rh) == 0) {
                     result = 0;
@@ -383,6 +389,12 @@ static int capture_region(Display *dpy, const char *out_opt, int delay_sec)
             KeySym ks = XLookupKeysym(&ev.xkey, 0);
             if (ks == XK_Escape || ks == XK_q) { result = 2; break; }
             if (ks == XK_Return || ks == XK_KP_Enter || ks == XK_space) {
+                if (geometry_only) {
+                    printf("0 0 %d %d\n", w, h);
+                    fflush(stdout);
+                    result = 0;
+                    break;
+                }
                 saved_path = out_opt ? strdup(out_opt) : make_default_path();
                 if (saved_path && write_png_region(saved_path, shot, 0, 0, w, h) == 0) {
                     result = 0;
@@ -418,16 +430,18 @@ static int capture_region(Display *dpy, const char *out_opt, int delay_sec)
 
 int main(int argc, char **argv)
 {
-    int full = 0, delay = 0;
+    int full = 0, delay = 0, geometry_only = 0;
     const char *out = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--full") == 0 || strcmp(argv[i], "-f") == 0) full = 1;
+        else if (strcmp(argv[i], "--geometry") == 0) geometry_only = 1;
         else if ((strcmp(argv[i], "--delay") == 0 || strcmp(argv[i], "-d") == 0) && i + 1 < argc)
             delay = atoi(argv[++i]);
         else if ((strcmp(argv[i], "--output") == 0 || strcmp(argv[i], "-o") == 0) && i + 1 < argc)
             out = argv[++i];
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            printf("Usage: ok-de-screenshot [--full] [--delay SEC] [--output FILE]\n");
+            printf("Usage: ok-de-screenshot [--full] [--delay SEC] [--output FILE]\n"
+                   "       ok-de-screenshot --geometry   (select a region, print: x y w h)\n");
             return 0;
         }
     }
@@ -437,7 +451,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "ok-de-screenshot: cannot open X display\n");
         return 1;
     }
-    int rc = full ? capture_full(dpy, out, delay) : capture_region(dpy, out, delay);
+    if (geometry_only) full = 0;
+    int rc = full ? capture_full(dpy, out, delay) : capture_region(dpy, out, delay, geometry_only);
     XCloseDisplay(dpy);
     return rc;
 }

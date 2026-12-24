@@ -77,6 +77,9 @@
     addMenuEntry(menu, "截图", null, function () {
       OKDE.call("apps.launch", { id: "ok-de-screenshot" }).catch(function () {});
     });
+    addMenuEntry(menu, "录屏", null, function () {
+      OKDE.call("apps.launch", { id: "ok-de-screenrecord" }).catch(function () {});
+    });
     addMenuEntry(menu, "桌面设置", null, function () {
       OKDE.call("apps.launch", { id: "ok-de-settings" }).catch(function () { openShell("settings"); });
     });
