@@ -80,6 +80,9 @@
     addMenuEntry(menu, "录屏", null, function () {
       OKDE.call("apps.launch", { id: "ok-de-screenrecord" }).catch(function () {});
     });
+    addMenuEntry(menu, "直播助手", null, function () {
+      OKDE.call("apps.launch", { id: "ok-de-livecast" }).catch(function () {});
+    });
     addMenuEntry(menu, "桌面设置", null, function () {
       OKDE.call("apps.launch", { id: "ok-de-settings" }).catch(function () { openShell("settings"); });
     });

@@ -3275,15 +3275,8 @@ static char *record_screenshot_bin(void)
     return burn_find_program("ok-de-screenshot");
 }
 
-static json_object *record_pick_region(char **err_code, char **err_msg)
+static json_object *pick_region_impl(char **err_code, char **err_msg)
 {
-    pthread_mutex_lock(&g_record_mu);
-    int active = g_record.active;
-    pthread_mutex_unlock(&g_record_mu);
-    if (active) {
-        set_error(err_code, err_msg, "BUSY", "录制中不能更改区域");
-        return NULL;
-    }
     char *bin = record_screenshot_bin();
     if (!bin) {
         set_error(err_code, err_msg, "NOT_FOUND", "未找到区域选择组件 ok-de-screenshot");
@@ -3363,6 +3356,18 @@ static json_object *record_pick_region(char **err_code, char **err_msg)
     return NULL;
 }
 
+static json_object *record_pick_region(char **err_code, char **err_msg)
+{
+    pthread_mutex_lock(&g_record_mu);
+    int active = g_record.active;
+    pthread_mutex_unlock(&g_record_mu);
+    if (active) {
+        set_error(err_code, err_msg, "BUSY", "录制中不能更改区域");
+        return NULL;
+    }
+    return pick_region_impl(err_code, err_msg);
+}
+
 static void record_shutdown(void)
 {
     pthread_mutex_lock(&g_record_mu);
@@ -3371,6 +3376,817 @@ static void record_shutdown(void)
     if (pid > 0) kill(pid, SIGINT);
 }
 
+/* ------------------------------------------------------------------ */
+/* Live streaming                                                     */
+/* ------------------------------------------------------------------ */
+
+struct live_job {
+    int active;
+    int stopping;
+    pid_t pid;
+    unsigned long seq;
+    char job_id[48];
+    char source[16];
+    char audio[16];
+    char display[128];
+    int x, y, w, h, fps, draw_mouse, bitrate;
+    char resolution[24];
+    char camera[128];
+    char *target;
+    char *target_mask;
+    char *key;
+    time_t started_at;
+    time_t stopped_at;
+    char state[24];
+    char last_message[512];
+};
+
+static struct live_job g_live = {0};
+static pthread_mutex_t g_live_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int live_camera_valid(const char *path)
+{
+    if (!path || strncmp(path, "/dev/video", 10) != 0) return 0;
+    const char *p = path + 10;
+    if (!*p) return 0;
+    for (; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+    }
+    return access(path, R_OK) == 0;
+}
+
+static int live_first_camera(char *out, size_t outsz)
+{
+    for (int i = 0; i < 32; i++) {
+        char cand[32];
+        snprintf(cand, sizeof(cand), "/dev/video%d", i);
+        if (live_camera_valid(cand)) {
+            g_strlcpy(out, cand, outsz);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void live_add_cameras(json_object *res)
+{
+    json_object *arr = json_object_new_array();
+    for (int i = 0; i < 32; i++) {
+        char cand[32];
+        snprintf(cand, sizeof(cand), "/dev/video%d", i);
+        if (live_camera_valid(cand))
+            json_object_array_add(arr, json_object_new_string(cand));
+    }
+    json_object_object_add(res, "cameras", arr);
+}
+
+static char *live_replace_all(const char *src, const char *needle, const char *repl)
+{
+    if (!src) return g_strdup("");
+    if (!needle || !*needle) return g_strdup(src);
+    if (!repl) repl = "";
+    size_t nlen = strlen(needle);
+    GString *out = g_string_new(NULL);
+    const char *p = src;
+    while (*p) {
+        const char *hit = strstr(p, needle);
+        if (!hit) {
+            g_string_append(out, p);
+            break;
+        }
+        for (const char *q = p; q < hit; q++) g_string_append_c(out, *q);
+        g_string_append(out, repl);
+        p = hit + nlen;
+    }
+    return g_string_free(out, FALSE);
+}
+
+static char *live_mask_target(const char *target)
+{
+    if (!target) return g_strdup("");
+    const char *scheme = strstr(target, "://");
+    if (!scheme) return g_strdup("***");
+    const char *host = scheme + 3;
+    const char *slash = strchr(host, '/');
+    if (!slash) return g_strdup_printf("%s/***", target);
+    return g_strdup_printf("%.*s/***", (int)(slash - target), target);
+}
+
+static char *live_scrub_secret(const char *text, const char *secret, const char *mask, const char *key)
+{
+    char *out = live_replace_all(text ? text : "", secret, mask ? mask : "***");
+    if (key && strlen(key) >= 3) {
+        char *next = live_replace_all(out, key, "***");
+        g_free(out);
+        out = next;
+    }
+    return out;
+}
+
+static int live_url_scheme_ok(const char *url)
+{
+    const char *sep = strstr(url, "://");
+    if (!sep) return 0;
+    size_t slen = (size_t)(sep - url);
+    if (!((slen == 4 && strncmp(url, "rtmp", 4) == 0) ||
+          (slen == 5 && strncmp(url, "rtmps", 5) == 0) ||
+          (slen == 6 && strncmp(url, "rtmpt", 6) == 0) ||
+          (slen == 7 && strncmp(url, "rtmpts", 7) == 0)))
+        return 0;
+    const char *host = sep + 3;
+    if (!*host || *host == '/' || *host == '?' || *host == '#') return 0;
+    return 1;
+}
+
+static int live_url_has_bad_char(const char *s)
+{
+    if (!s) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p <= 0x20 || *p == 0x7f) return 1;
+    }
+    return 0;
+}
+
+static char *live_build_target(const char *raw_url, const char *raw_key,
+                               char **err_code, char **err_msg)
+{
+    char *url = g_strdup(raw_url ? raw_url : "");
+    g_strstrip(url);
+    if (!*url) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "请填写推流地址");
+        g_free(url);
+        return NULL;
+    }
+    if (strlen(url) > 1024) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "推流地址过长");
+        g_free(url);
+        return NULL;
+    }
+    if (!live_url_scheme_ok(url)) {
+        set_error(err_code, err_msg, "INVALID_PARAMS",
+                  "推流地址必须以 rtmp://、rtmps://、rtmpt:// 或 rtmpts:// 开头");
+        g_free(url);
+        return NULL;
+    }
+    if (live_url_has_bad_char(url)) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "推流地址不能包含空白或控制字符");
+        g_free(url);
+        return NULL;
+    }
+
+    char *key = g_strdup(raw_key ? raw_key : "");
+    g_strstrip(key);
+    if (strlen(key) > 256) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "串流密钥过长");
+        g_free(key); g_free(url);
+        return NULL;
+    }
+    if (*key && (live_url_has_bad_char(key) || strchr(key, '/'))) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "串流密钥不能包含空白、斜杠或控制字符");
+        g_free(key); g_free(url);
+        return NULL;
+    }
+
+    char *target = NULL;
+    if (strstr(url, "{key}")) {
+        if (!*key) {
+            set_error(err_code, err_msg, "INVALID_PARAMS",
+                      "推流地址中包含 {key} 占位符，请填写串流密钥");
+            g_free(key); g_free(url);
+            return NULL;
+        }
+        target = live_replace_all(url, "{key}", key);
+    } else if (*key) {
+        size_t ulen = strlen(url);
+        if (ulen > 0 && url[ulen - 1] == '/')
+            target = g_strdup_printf("%s%s", url, key);
+        else
+            target = g_strdup_printf("%s/%s", url, key);
+    } else {
+        target = g_strdup(url);
+    }
+    g_free(key);
+    g_free(url);
+    if (!target || strlen(target) > 1600) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "推流地址过长");
+        g_free(target);
+        return NULL;
+    }
+    return target;
+}
+
+static void live_probe_tools(const char *ff, int *has_rtmp, int *has_x264, int *has_aac)
+{
+    *has_rtmp = 0; *has_x264 = 0; *has_aac = 0;
+    if (!ff || !*ff) return;
+    int st = -1;
+    char *prot_argv[] = { (char *)ff, (char *)"-hide_banner", (char *)"-protocols", NULL };
+    char *prot = record_run_text(prot_argv, &st);
+    if (prot) {
+        *has_rtmp = strstr(prot, "rtmp") != NULL;
+        g_free(prot);
+    }
+    char *enc_argv[] = { (char *)ff, (char *)"-hide_banner", (char *)"-encoders", NULL };
+    char *enc = record_run_text(enc_argv, &st);
+    if (enc) {
+        *has_x264 = strstr(enc, "libx264") != NULL;
+        *has_aac = strstr(enc, " aac ") != NULL || strstr(enc, "\naac ") != NULL ||
+                   strstr(enc, " aac\n") != NULL || strstr(enc, "aac\n") != NULL;
+        g_free(enc);
+    }
+}
+
+static void live_emit(const char *job_id, const char *state, const char *message, const char *target_mask)
+{
+    json_object *p = json_object_new_object();
+    json_object_object_add(p, "jobId", json_object_new_string(job_id ? job_id : ""));
+    json_object_object_add(p, "state", json_object_new_string(state ? state : ""));
+    if (message) json_object_object_add(p, "message", json_object_new_string(message));
+    if (target_mask) json_object_object_add(p, "target", json_object_new_string(target_mask));
+    broadcast_event("live.event", p);
+}
+
+static gpointer live_monitor_thread(gpointer data)
+{
+    int err_fd = (int)(intptr_t)data;
+    char raw[4097];
+    size_t rlen = 0;
+    raw[0] = '\0';
+    for (;;) {
+        char buf[1024];
+        ssize_t r = read(err_fd, buf, sizeof(buf));
+        if (r > 0) {
+            size_t rr = (size_t)r;
+            if (rlen + rr > sizeof(raw) - 1) {
+                size_t drop = rlen + rr - (sizeof(raw) - 1);
+                memmove(raw, raw + drop, rlen - drop);
+                rlen -= drop;
+            }
+            memcpy(raw + rlen, buf, rr);
+            rlen += rr;
+            raw[rlen] = '\0';
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+    close(err_fd);
+
+    char id[48];
+    char *secret = NULL, *mask = NULL, *key = NULL;
+    pid_t pid;
+    pthread_mutex_lock(&g_live_mu);
+    g_strlcpy(id, g_live.job_id, sizeof(id));
+    pid = g_live.pid;
+    secret = g_live.target ? g_strdup(g_live.target) : NULL;
+    mask = g_live.target_mask ? g_strdup(g_live.target_mask) : NULL;
+    key = g_live.key ? g_strdup(g_live.key) : NULL;
+    pthread_mutex_unlock(&g_live_mu);
+
+    int status = 0;
+    pid_t w;
+    do { w = waitpid(pid, &status, 0); } while (w < 0 && errno == EINTR);
+
+    int stopping;
+    pthread_mutex_lock(&g_live_mu);
+    stopping = g_live.stopping;
+    g_live.active = 0;
+    g_live.pid = 0;
+    g_live.stopping = 0;
+    g_live.stopped_at = time(NULL);
+    pthread_mutex_unlock(&g_live_mu);
+
+    char tail[400];
+    tail[0] = '\0';
+    char *endp = raw + rlen;
+    while (endp > raw && (endp[-1] == '\n' || endp[-1] == '\r' || endp[-1] == ' ' || endp[-1] == '\t'))
+        *--endp = '\0';
+    if (endp > raw) {
+        char *line = endp;
+        while (line > raw && line[-1] != '\n') line--;
+        size_t ll = strlen(line);
+        while (ll > 0 && (line[ll - 1] == '\r' || line[ll - 1] == ' ' || line[ll - 1] == '\t'))
+            line[--ll] = '\0';
+        g_strlcpy(tail, line, sizeof(tail));
+    }
+    char *tail_clean = live_scrub_secret(tail, secret, mask, key);
+
+    const char *state;
+    char msg[700];
+    int exited_ok = (w == pid && WIFEXITED(status));
+    int signaled = (w == pid && WIFSIGNALED(status));
+    int exit_code = exited_ok ? WEXITSTATUS(status) : -1;
+    int term_sig = signaled ? WTERMSIG(status) : 0;
+    if (stopping) {
+        int normal_stop = (exited_ok && exit_code == 0) ||
+                          (signaled && (term_sig == SIGINT || term_sig == SIGTERM)) ||
+                          (tail_clean && strstr(tail_clean, "Exiting normally") != NULL);
+        if (normal_stop) {
+            state = "done";
+            snprintf(msg, sizeof(msg), "直播已结束");
+        } else {
+            state = "failed";
+            snprintf(msg, sizeof(msg), "结束直播时出错%s%s",
+                     tail_clean[0] ? "：" : "", tail_clean);
+        }
+    } else {
+        state = "failed";
+        if (tail_clean[0])
+            snprintf(msg, sizeof(msg), "推流已中断：%s", tail_clean);
+        else if (exited_ok && exit_code == 0)
+            snprintf(msg, sizeof(msg), "推流已中断：ffmpeg 已退出");
+        else
+            snprintf(msg, sizeof(msg), "推流已中断（ffmpeg 退出码 %d）", exit_code);
+    }
+    char *clean = live_scrub_secret(msg, secret, mask, key);
+
+    pthread_mutex_lock(&g_live_mu);
+    g_strlcpy(g_live.state, state, sizeof(g_live.state));
+    g_strlcpy(g_live.last_message, clean, sizeof(g_live.last_message));
+    pthread_mutex_unlock(&g_live_mu);
+
+    live_emit(id, state, clean, mask);
+    g_free(tail_clean);
+    g_free(clean);
+    g_free(secret);
+    g_free(mask);
+    g_free(key);
+    return NULL;
+}
+
+static json_object *live_info(void)
+{
+    json_object *res = json_object_new_object();
+    char *ff = burn_find_program("ffmpeg");
+    json_object_object_add(res, "hasFfmpeg", json_object_new_boolean(ff != NULL));
+    json_object_object_add(res, "ffmpegPath", json_object_new_string(ff ? ff : ""));
+    int has_rtmp = 0, has_x264 = 0, has_aac = 0;
+    live_probe_tools(ff, &has_rtmp, &has_x264, &has_aac);
+    json_object_object_add(res, "hasRtmp", json_object_new_boolean(has_rtmp));
+    json_object_object_add(res, "hasX264", json_object_new_boolean(has_x264));
+    json_object_object_add(res, "hasAac", json_object_new_boolean(has_aac));
+    struct record_audio_probe ap;
+    memset(&ap, 0, sizeof(ap));
+    if (ff) record_probe_audio(ff, &ap);
+    g_free(ff);
+    json_object_object_add(res, "audioAvailable", json_object_new_boolean(ap.available));
+    json_object_object_add(res, "audioMic", json_object_new_boolean(ap.has_mic));
+    json_object_object_add(res, "audioSystem", json_object_new_boolean(ap.has_sys));
+    json_object_object_add(res, "micSource", json_object_new_string(ap.mic));
+    json_object_object_add(res, "systemSource", json_object_new_string(ap.sys));
+    const char *audio_default = ap.has_sys ? "system" : (ap.has_mic ? "mic" : "none");
+    json_object_object_add(res, "audioDefault", json_object_new_string(audio_default));
+    const char *disp = g_getenv("DISPLAY");
+    json_object_object_add(res, "display", json_object_new_string(disp ? disp : ""));
+    int sw = 0, sh = 0;
+    int ok = record_screen_size(&sw, &sh) == 0;
+    json_object_object_add(res, "screenOk", json_object_new_boolean(ok));
+    json_object_object_add(res, "screenWidth", json_object_new_int(sw));
+    json_object_object_add(res, "screenHeight", json_object_new_int(sh));
+    live_add_cameras(res);
+    return res;
+}
+
+static json_object *live_status(void)
+{
+    json_object *res = json_object_new_object();
+    pthread_mutex_lock(&g_live_mu);
+    json_object_object_add(res, "active", json_object_new_boolean(g_live.active));
+    json_object_object_add(res, "stopping", json_object_new_boolean(g_live.stopping));
+    json_object_object_add(res, "jobId", json_object_new_string(g_live.job_id));
+    json_object_object_add(res, "state", json_object_new_string(g_live.state[0] ? g_live.state : "idle"));
+    json_object_object_add(res, "message", json_object_new_string(g_live.last_message));
+    json_object_object_add(res, "source", json_object_new_string(g_live.source));
+    json_object_object_add(res, "audio", json_object_new_string(g_live.audio));
+    json_object_object_add(res, "resolution", json_object_new_string(g_live.resolution));
+    json_object_object_add(res, "x", json_object_new_int(g_live.x));
+    json_object_object_add(res, "y", json_object_new_int(g_live.y));
+    json_object_object_add(res, "width", json_object_new_int(g_live.w));
+    json_object_object_add(res, "height", json_object_new_int(g_live.h));
+    json_object_object_add(res, "fps", json_object_new_int(g_live.fps));
+    json_object_object_add(res, "bitrate", json_object_new_int(g_live.bitrate));
+    json_object_object_add(res, "drawMouse", json_object_new_boolean(g_live.draw_mouse));
+    json_object_object_add(res, "camera", json_object_new_string(g_live.camera));
+    json_object_object_add(res, "target", json_object_new_string(g_live.target_mask ? g_live.target_mask : ""));
+    json_object_object_add(res, "startedAt", json_object_new_int64((int64_t)g_live.started_at));
+    int elapsed = 0;
+    if (g_live.started_at > 0) {
+        time_t end = g_live.active ? time(NULL) : (g_live.stopped_at ? g_live.stopped_at : time(NULL));
+        elapsed = (int)(end - g_live.started_at);
+        if (elapsed < 0) elapsed = 0;
+    }
+    json_object_object_add(res, "elapsed", json_object_new_int(elapsed));
+    pthread_mutex_unlock(&g_live_mu);
+    return res;
+}
+
+static json_object *live_start(json_object *params, char **err_code, char **err_msg)
+{
+    pthread_mutex_lock(&g_live_mu);
+    int already = g_live.active;
+    pthread_mutex_unlock(&g_live_mu);
+    if (already) {
+        set_error(err_code, err_msg, "BUSY", "已有直播任务正在进行");
+        return NULL;
+    }
+
+    const char *source = param_str(params, "source");
+    if (!source || !*source) source = "full";
+    if (strcmp(source, "full") != 0 && strcmp(source, "region") != 0 &&
+        strcmp(source, "camera") != 0) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "source 只能是 full、region 或 camera");
+        return NULL;
+    }
+
+    int fps = param_int(params, "fps", 24);
+    if (fps < 5) fps = 5;
+    if (fps > 60) fps = 60;
+    int draw_mouse = param_bool(params, "drawMouse", TRUE) ? 1 : 0;
+    if (strcmp(source, "camera") == 0) draw_mouse = 0;
+    int bitrate = param_int(params, "bitrate", 2500);
+    if (bitrate < 500) bitrate = 500;
+    if (bitrate > 12000) bitrate = 12000;
+
+    const char *resolution = param_str(params, "resolution");
+    if (!resolution || !*resolution) resolution = "1280x720";
+    int out_w = 0, out_h = 0;
+    int source_size = 0;
+    if (strcmp(resolution, "source") == 0) {
+        source_size = 1;
+    } else {
+        char extra = 0;
+        if (sscanf(resolution, "%dx%d%c", &out_w, &out_h, &extra) != 2 ||
+            out_w < 160 || out_h < 160 || out_w > 3840 || out_h > 2160 ||
+            (out_w & 1) || (out_h & 1)) {
+            set_error(err_code, err_msg, "INVALID_PARAMS",
+                      "resolution 只能是 source 或有效的偶数分辨率（160×160 至 3840×2160）");
+            return NULL;
+        }
+    }
+
+    const char *audio = param_str(params, "audio");
+    if (!audio || !*audio) audio = "none";
+    if (strcmp(audio, "mic+system") == 0) audio = "both";
+    int want_mic = 0, want_sys = 0;
+    if (strcmp(audio, "none") == 0) {
+        want_mic = want_sys = 0;
+    } else if (strcmp(audio, "mic") == 0) {
+        want_mic = 1;
+    } else if (strcmp(audio, "system") == 0) {
+        want_sys = 1;
+    } else if (strcmp(audio, "both") == 0) {
+        want_mic = want_sys = 1;
+    } else {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "audio 只能是 none、mic、system 或 both");
+        return NULL;
+    }
+
+    char *target = live_build_target(param_str(params, "url"), param_str(params, "key"),
+                                     err_code, err_msg);
+    if (!target) return NULL;
+
+    int sw = 0, sh = 0, x = 0, y = 0, w = 0, h = 0;
+    char camera_path[128] = "";
+    if (strcmp(source, "camera") == 0) {
+        const char *cam = param_str(params, "camera");
+        if (!cam || !*cam) {
+            if (live_first_camera(camera_path, sizeof(camera_path)) != 0) {
+                set_error(err_code, err_msg, "NO_CAMERA", "未检测到摄像头设备（/dev/video*）");
+                return NULL;
+            }
+        } else {
+            if (!live_camera_valid(cam)) {
+                set_error(err_code, err_msg, "NO_CAMERA", "指定的摄像头设备不可用");
+                return NULL;
+            }
+            g_strlcpy(camera_path, cam, sizeof(camera_path));
+        }
+    } else {
+        if (record_screen_size(&sw, &sh) != 0) {
+            set_error(err_code, err_msg, "NO_DISPLAY", "无法连接 X 显示器");
+            return NULL;
+        }
+        x = 0; y = 0; w = sw; h = sh;
+        if (strcmp(source, "region") == 0) {
+            x = param_int(params, "x", -1);
+            y = param_int(params, "y", -1);
+            w = param_int(params, "width", 0);
+            h = param_int(params, "height", 0);
+            if (x < 0 || y < 0 || w < 2 || h < 2 || x + w > sw || y + h > sh) {
+                set_error(err_code, err_msg, "INVALID_PARAMS", "无效的直播区域");
+                return NULL;
+            }
+            w &= ~1;
+            h &= ~1;
+            if (w < 2 || h < 2) {
+                set_error(err_code, err_msg, "INVALID_PARAMS", "无效的直播区域");
+                return NULL;
+            }
+        }
+    }
+
+    char *ff = burn_find_program("ffmpeg");
+    if (!ff) {
+        set_error(err_code, err_msg, "NO_FFMPEG", "未找到 ffmpeg，请安装 ffmpeg");
+        g_free(target);
+        return NULL;
+    }
+
+    struct record_audio_probe ap;
+    memset(&ap, 0, sizeof(ap));
+    if (want_mic || want_sys) {
+        record_probe_audio(ff, &ap);
+        if ((want_mic && !ap.has_mic) || (want_sys && !ap.has_sys)) {
+            if (want_sys && !ap.has_sys)
+                set_error(err_code, err_msg, "NO_AUDIO", "未检测到系统声音采集源（需要 PulseAudio/PipeWire）");
+            else
+                set_error(err_code, err_msg, "NO_AUDIO", "未检测到麦克风采集源（需要 PulseAudio/PipeWire）");
+            g_free(target); g_free(ff);
+            return NULL;
+        }
+    }
+
+    char *key_copy = g_strdup(param_str(params, "key") ? param_str(params, "key") : "");
+    g_strstrip(key_copy);
+    char *mask = live_mask_target(target);
+
+    const char *disp = g_getenv("DISPLAY");
+    if (!disp || !*disp) disp = ":0";
+    char input[256], fpsarg[16], sizearg[32], camerafps[16];
+    if (strcmp(source, "camera") == 0) {
+        input[0] = '\0';
+        snprintf(camerafps, sizeof(camerafps), "%d", fps);
+    } else {
+        record_grab_input(disp, x, y, input, sizeof(input));
+    }
+    snprintf(fpsarg, sizeof(fpsarg), "%d", fps);
+    snprintf(sizearg, sizeof(sizearg), "%dx%d", w, h);
+
+    char vf[512];
+    if (source_size) {
+        snprintf(vf, sizeof(vf),
+                 "fps=%d,pad=ceil(iw/2)*2:ceil(ih/2)*2,setsar=1", fps);
+    } else {
+        snprintf(vf, sizeof(vf),
+                 "fps=%d,scale=%d:%d:force_original_aspect_ratio=decrease,"
+                 "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1",
+                 fps, out_w, out_h, out_w, out_h);
+    }
+    char filter[800];
+    if (want_mic && want_sys) {
+        snprintf(filter, sizeof(filter),
+                 "[0:v:0]%s[vout];[1:a:0][2:a:0]amix=inputs=2:duration=longest:dropout_transition=0[aout]",
+                 vf);
+    } else {
+        snprintf(filter, sizeof(filter), "[0:v:0]%s[vout]", vf);
+    }
+
+    char bitrate_arg[32], maxrate_arg[32], bufsize_arg[32], garg[24];
+    snprintf(bitrate_arg, sizeof(bitrate_arg), "%dk", bitrate);
+    snprintf(maxrate_arg, sizeof(maxrate_arg), "%dk", bitrate);
+    snprintf(bufsize_arg, sizeof(bufsize_arg), "%dk", bitrate * 2);
+    snprintf(garg, sizeof(garg), "%d", fps * 2);
+
+    char *argv[96];
+    int ac = 0;
+    argv[ac++] = ff;
+    argv[ac++] = (char *)"-hide_banner";
+    argv[ac++] = (char *)"-loglevel";
+    argv[ac++] = (char *)"info";
+    argv[ac++] = (char *)"-nostdin";
+    argv[ac++] = (char *)"-y";
+    argv[ac++] = (char *)"-thread_queue_size";
+    argv[ac++] = (char *)"512";
+    if (strcmp(source, "camera") == 0) {
+        argv[ac++] = (char *)"-f";
+        argv[ac++] = (char *)"v4l2";
+        argv[ac++] = (char *)"-framerate";
+        argv[ac++] = camerafps;
+        argv[ac++] = (char *)"-i";
+        argv[ac++] = camera_path;
+    } else {
+        argv[ac++] = (char *)"-f";
+        argv[ac++] = (char *)"x11grab";
+        argv[ac++] = (char *)"-draw_mouse";
+        argv[ac++] = (char *)(draw_mouse ? "1" : "0");
+        argv[ac++] = (char *)"-framerate";
+        argv[ac++] = fpsarg;
+        argv[ac++] = (char *)"-video_size";
+        argv[ac++] = sizearg;
+        argv[ac++] = (char *)"-i";
+        argv[ac++] = input;
+    }
+    if (want_mic) {
+        argv[ac++] = (char *)"-thread_queue_size";
+        argv[ac++] = (char *)"512";
+        argv[ac++] = (char *)"-f";
+        argv[ac++] = (char *)"pulse";
+        argv[ac++] = (char *)"-i";
+        argv[ac++] = ap.mic;
+    }
+    if (want_sys) {
+        argv[ac++] = (char *)"-thread_queue_size";
+        argv[ac++] = (char *)"512";
+        argv[ac++] = (char *)"-f";
+        argv[ac++] = (char *)"pulse";
+        argv[ac++] = (char *)"-i";
+        argv[ac++] = ap.sys;
+    }
+    argv[ac++] = (char *)"-filter_complex";
+    argv[ac++] = filter;
+    argv[ac++] = (char *)"-map";
+    argv[ac++] = (char *)"[vout]";
+    if (want_mic && want_sys) {
+        argv[ac++] = (char *)"-map";
+        argv[ac++] = (char *)"[aout]";
+    } else if (want_mic || want_sys) {
+        argv[ac++] = (char *)"-map";
+        argv[ac++] = (char *)"1:a:0";
+    } else {
+        argv[ac++] = (char *)"-an";
+    }
+    argv[ac++] = (char *)"-c:v";
+    argv[ac++] = (char *)"libx264";
+    argv[ac++] = (char *)"-preset";
+    argv[ac++] = (char *)"veryfast";
+    argv[ac++] = (char *)"-tune";
+    argv[ac++] = (char *)"zerolatency";
+    argv[ac++] = (char *)"-b:v";
+    argv[ac++] = bitrate_arg;
+    argv[ac++] = (char *)"-maxrate";
+    argv[ac++] = maxrate_arg;
+    argv[ac++] = (char *)"-bufsize";
+    argv[ac++] = bufsize_arg;
+    argv[ac++] = (char *)"-pix_fmt";
+    argv[ac++] = (char *)"yuv420p";
+    argv[ac++] = (char *)"-g";
+    argv[ac++] = garg;
+    if (want_mic || want_sys) {
+        argv[ac++] = (char *)"-c:a";
+        argv[ac++] = (char *)"aac";
+        argv[ac++] = (char *)"-b:a";
+        argv[ac++] = (char *)"128k";
+    }
+    argv[ac++] = (char *)"-f";
+    argv[ac++] = (char *)"flv";
+    argv[ac++] = (char *)"-flvflags";
+    argv[ac++] = (char *)"no_duration_filesize";
+    argv[ac++] = target;
+    argv[ac] = NULL;
+
+    char jobid[48];
+    int errpipe[2] = { -1, -1 };
+    if (pipe(errpipe) != 0) {
+        set_error(err_code, err_msg, "PIPE_FAILED", strerror(errno));
+        g_free(target); g_free(mask); g_free(key_copy); g_free(ff);
+        return NULL;
+    }
+    pthread_mutex_lock(&g_live_mu);
+    if (g_live.active) {
+        pthread_mutex_unlock(&g_live_mu);
+        close(errpipe[0]); close(errpipe[1]);
+        set_error(err_code, err_msg, "BUSY", "已有直播任务正在进行");
+        g_free(target); g_free(mask); g_free(key_copy); g_free(ff);
+        return NULL;
+    }
+    g_live.seq++;
+    snprintf(g_live.job_id, sizeof(g_live.job_id), "live-%lu-%ld", g_live.seq, (long)time(NULL));
+    g_strlcpy(jobid, g_live.job_id, sizeof(jobid));
+    g_strlcpy(g_live.source, source, sizeof(g_live.source));
+    g_strlcpy(g_live.audio, audio, sizeof(g_live.audio));
+    g_strlcpy(g_live.display, disp, sizeof(g_live.display));
+    g_strlcpy(g_live.resolution, resolution, sizeof(g_live.resolution));
+    g_strlcpy(g_live.camera, camera_path, sizeof(g_live.camera));
+    g_live.x = x; g_live.y = y; g_live.w = w; g_live.h = h;
+    g_live.fps = fps;
+    g_live.draw_mouse = draw_mouse;
+    g_live.bitrate = bitrate;
+    g_free(g_live.target); g_live.target = g_strdup(target);
+    g_free(g_live.target_mask); g_live.target_mask = g_strdup(mask);
+    g_free(g_live.key);
+    g_live.key = *key_copy ? g_strdup(key_copy) : NULL;
+    g_live.started_at = time(NULL);
+    g_live.stopped_at = 0;
+    g_live.active = 1;
+    g_live.stopping = 0;
+    g_live.pid = 0;
+    g_strlcpy(g_live.state, "starting", sizeof(g_live.state));
+    g_strlcpy(g_live.last_message, "正在连接推流服务器...", sizeof(g_live.last_message));
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(errpipe[0]); close(errpipe[1]);
+        g_live.active = 0;
+        g_strlcpy(g_live.state, "failed", sizeof(g_live.state));
+        g_strlcpy(g_live.last_message, "无法启动 ffmpeg 进程", sizeof(g_live.last_message));
+        pthread_mutex_unlock(&g_live_mu);
+        set_error(err_code, err_msg, "FORK_FAILED", "无法启动 ffmpeg 进程");
+        g_free(target); g_free(mask); g_free(key_copy); g_free(ff);
+        return NULL;
+    }
+    if (pid == 0) {
+        close(errpipe[0]);
+        setpgid(0, 0);
+        dup2(errpipe[1], STDOUT_FILENO);
+        dup2(errpipe[1], STDERR_FILENO);
+        if (errpipe[1] > 2) close(errpipe[1]);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            if (dn > 2) close(dn);
+        }
+        for (int cfd = 3; cfd < 1024; cfd++) close(cfd);
+        signal(SIGPIPE, SIG_DFL);
+        char **envp = burn_child_env();
+        execve(ff, argv, envp ? envp : environ);
+        _exit(127);
+    }
+    close(errpipe[1]);
+    g_live.pid = pid;
+    g_strlcpy(g_live.state, "live", sizeof(g_live.state));
+    g_strlcpy(g_live.last_message, "正在推流...", sizeof(g_live.last_message));
+    time_t started_at = g_live.started_at;
+    pthread_mutex_unlock(&g_live_mu);
+
+    GThread *th = g_thread_new("okde-live", live_monitor_thread, (gpointer)(intptr_t)errpipe[0]);
+    g_thread_unref(th);
+    g_free(ff);
+
+    live_emit(jobid, "live", "正在推流...", mask);
+    json_object *res = json_object_new_object();
+    json_object_object_add(res, "jobId", json_object_new_string(jobid));
+    json_object_object_add(res, "target", json_object_new_string(mask));
+    json_object_object_add(res, "source", json_object_new_string(source));
+    json_object_object_add(res, "audio", json_object_new_string(audio));
+    json_object_object_add(res, "resolution", json_object_new_string(resolution));
+    json_object_object_add(res, "x", json_object_new_int(x));
+    json_object_object_add(res, "y", json_object_new_int(y));
+    json_object_object_add(res, "width", json_object_new_int(w));
+    json_object_object_add(res, "height", json_object_new_int(h));
+    json_object_object_add(res, "fps", json_object_new_int(fps));
+    json_object_object_add(res, "bitrate", json_object_new_int(bitrate));
+    json_object_object_add(res, "drawMouse", json_object_new_boolean(draw_mouse));
+    json_object_object_add(res, "camera", json_object_new_string(camera_path));
+    json_object_object_add(res, "startedAt", json_object_new_int64((int64_t)started_at));
+    json_object_object_add(res, "state", json_object_new_string("live"));
+    g_free(target);
+    g_free(mask);
+    g_free(key_copy);
+    return res;
+}
+
+static json_object *live_stop(void)
+{
+    pthread_mutex_lock(&g_live_mu);
+    int active = g_live.active;
+    int stopping = g_live.stopping;
+    pid_t pid = active ? g_live.pid : 0;
+    char id[48];
+    g_strlcpy(id, g_live.job_id, sizeof(id));
+    char *mask = g_strdup(g_live.target_mask ? g_live.target_mask : "");
+    if (active && !stopping) {
+        g_live.stopping = 1;
+        g_strlcpy(g_live.state, "stopping", sizeof(g_live.state));
+        g_strlcpy(g_live.last_message, "正在结束直播...", sizeof(g_live.last_message));
+    }
+    pthread_mutex_unlock(&g_live_mu);
+
+    json_object *res = json_object_new_object();
+    if (!active) {
+        json_object_object_add(res, "stopping", json_object_new_boolean(0));
+        g_free(mask);
+        return res;
+    }
+    if (!stopping) {
+        if (pid > 0) kill(pid, SIGINT);
+        live_emit(id, "stopping", "正在结束直播...", mask);
+    }
+    json_object_object_add(res, "stopping", json_object_new_boolean(1));
+    json_object_object_add(res, "jobId", json_object_new_string(id));
+    json_object_object_add(res, "target", json_object_new_string(mask));
+    g_free(mask);
+    return res;
+}
+
+static json_object *live_pick_region(char **err_code, char **err_msg)
+{
+    pthread_mutex_lock(&g_live_mu);
+    int active = g_live.active;
+    pthread_mutex_unlock(&g_live_mu);
+    if (active) {
+        set_error(err_code, err_msg, "BUSY", "直播中不能更改区域");
+        return NULL;
+    }
+    return pick_region_impl(err_code, err_msg);
+}
+
+static void live_shutdown(void)
+{
+    pthread_mutex_lock(&g_live_mu);
+    pid_t pid = g_live.active ? g_live.pid : 0;
+    pthread_mutex_unlock(&g_live_mu);
+    if (pid > 0) kill(pid, SIGINT);
+}
 /* ------------------------------------------------------------------ */
 /* Request dispatch                                                   */
 /* ------------------------------------------------------------------ */
@@ -3508,6 +4324,11 @@ static json_object *dispatch(const char *method, json_object *params,
     if (strcmp(method, "record.start") == 0) return record_start(params, err_code, err_msg);
     if (strcmp(method, "record.stop") == 0) return record_stop();
     if (strcmp(method, "record.pickRegion") == 0) return record_pick_region(err_code, err_msg);
+    if (strcmp(method, "live.info") == 0) return live_info();
+    if (strcmp(method, "live.status") == 0) return live_status();
+    if (strcmp(method, "live.start") == 0) return live_start(params, err_code, err_msg);
+    if (strcmp(method, "live.stop") == 0) return live_stop();
+    if (strcmp(method, "live.pickRegion") == 0) return live_pick_region(err_code, err_msg);
     if (strcmp(method, "burn.erase") == 0) return burn_erase(params, err_code, err_msg);
     if (strcmp(method, "burn.cancel") == 0) return burn_cancel();
 
@@ -3731,6 +4552,7 @@ int main(int argc, char **argv)
     }
 
     record_shutdown();
+    live_shutdown();
     close(srv);
     unlink(g_socket_path);
     g_free(g_socket_path);

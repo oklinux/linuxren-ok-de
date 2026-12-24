@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=直播助手
+Name[en]=Live Streamer
+Comment=采集屏幕、区域或摄像头并推流到 RTMP/RTMPS 服务器
+Exec=ok-de-livecast
+Icon=camera-video
+Terminal=false
+Categories=AudioVideo;Video;Network;Utility;

@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de 直播助手</title>
+<link rel="stylesheet" href="common/okde.css">
+<link rel="stylesheet" href="common/apps.css">
+<style>
+  .live-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 10px; background: #efeee9; }
+  .live-card { max-width: 760px; margin: 0 auto; background: #fbfaf6; border: 1px solid #b9b5aa; }
+  .live-title { background: linear-gradient(#e8e6df, #d6d3cb); border-bottom: 1px solid #b9b5aa; padding: 5px 9px; font-weight: bold; color: #1f4f86; }
+  .live-section { padding: 10px 12px; border-bottom: 1px solid #e1ded5; }
+  .live-section:last-child { border-bottom: none; }
+  .section-label { font-weight: bold; color: #333; margin-bottom: 6px; }
+  .mode-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .radio { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+  .region-line, .camera-line { margin-top: 7px; }
+  .camera-line { display: none; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .camera-line .app-select { min-width: 180px; max-width: 260px; }
+  .region-summary { font-size: 12px; color: #555; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; align-items: center; }
+  .field { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .field > label:first-child { flex: 0 0 72px; color: #333; }
+  .field > label.radio { flex: none; white-space: nowrap; }
+  .field .app-input, .field .app-select { flex: 1 1 auto; min-width: 0; }
+  .live-hint { font-size: 12px; color: #666; line-height: 1.55; margin-top: 6px; }
+  .live-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+  .live-actions .spacer { flex: 1 1 auto; }
+  .live-btn-big { padding: 7px 22px; font-weight: bold; font-size: 13px; }
+  .app-btn:disabled { color: #999; cursor: default; background: #e7e5df; border-color: #b9b5aa; }
+  .app-btn.primary:disabled { color: #e5e5e5; background: #a9bdd2; border-color: #8aa0b8; }
+  .app-btn.danger:disabled { color: #d8c3c0; background: #d9b7b3; border-color: #c3a19d; }
+  .status-head { display: flex; align-items: center; gap: 10px; }
+  .live-dot { width: 10px; height: 10px; border-radius: 50%; background: #aaa; display: inline-block; flex: 0 0 auto; }
+  .live-dot.on { background: #2f9e44; box-shadow: 0 0 0 3px rgba(47,158,68,.18); animation: livepulse 1s infinite; }
+  @keyframes livepulse { 50% { opacity: .35; } }
+  .status-text { font-weight: bold; color: #1f4f86; flex: 1 1 auto; }
+  .timer { font-family: var(--mono); font-size: 17px; font-weight: bold; color: #333; }
+  .target-path { margin-top: 7px; font-size: 12px; color: #444; word-break: break-all; user-select: text; -webkit-user-select: text; }
+  .env-warning { display: none; padding: 6px 9px; margin-bottom: 9px; background: #f5d4cf; border: 1px solid #d3a098; color: #8e2a20; font-size: 12px; line-height: 1.5; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title">直播助手</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body" style="padding:0; gap:0;">
+    <div class="app-toolbar">
+      <span class="app-hint" id="ffmpeg-hint">正在检查推流环境...</span>
+      <span class="spacer"></span>
+      <span class="app-hint" id="screen-hint"></span>
+      <span class="app-hint" id="camera-hint"></span>
+    </div>
+    <div class="live-body">
+      <div class="live-card">
+        <div class="live-title">直播设置</div>
+        <div class="live-section">
+          <div class="env-warning" id="env-warning"></div>
+          <div class="section-label">直播画面</div>
+          <div class="mode-row">
+            <label class="radio"><input type="radio" name="live-source" value="full" checked> 全屏</label>
+            <label class="radio"><input type="radio" name="live-source" value="region"> 区域</label>
+            <label class="radio" id="camera-radio-label"><input type="radio" name="live-source" value="camera"> 摄像头</label>
+            <button class="app-btn" id="btn-pick-region">选择区域...</button>
+          </div>
+          <div class="camera-line" id="camera-line">
+            <span class="region-summary">摄像头设备</span>
+            <select class="app-select" id="live-camera"></select>
+          </div>
+          <div class="region-line"><span class="region-summary" id="region-summary">整个屏幕</span></div>
+        </div>
+        <div class="live-section">
+          <div class="section-label">推流目标</div>
+          <div class="grid2">
+            <div class="field" style="grid-column: 1 / span 2;">
+              <label for="live-url">推流地址</label>
+              <input class="app-input" id="live-url" type="text" spellcheck="false" autocomplete="off"
+                     placeholder="rtmp://live.example.com/live/">
+            </div>
+            <div class="field" style="grid-column: 1 / span 2;">
+              <label for="live-key">串流密钥</label>
+              <input class="app-input" id="live-key" type="text" spellcheck="false" autocomplete="off"
+                     placeholder="可选；地址中可用 {key} 占位">
+            </div>
+          </div>
+          <div class="live-hint">支持 rtmp://、rtmps://、rtmpt://、rtmpts://。地址和密钥分开填写时会自动拼接为“地址/密钥”；地址中写 <b>{key}</b> 时会替换为密钥；地址已含密钥时串流密钥留空。密钥只用于本次推流，不写入状态或日志。</div>
+        </div>
+        <div class="live-section">
+          <div class="section-label">编码与音频</div>
+          <div class="grid2">
+            <div class="field"><label for="live-resolution">分辨率</label>
+              <select class="app-select" id="live-resolution">
+                <option value="1280x720" selected>1280 × 720（推荐）</option>
+                <option value="1920x1080">1920 × 1080</option>
+                <option value="854x480">854 × 480</option>
+                <option value="source">保持原始尺寸</option>
+              </select>
+            </div>
+            <div class="field"><label for="live-fps">帧率</label>
+              <select class="app-select" id="live-fps">
+                <option value="15">15 fps（省资源）</option>
+                <option value="24">24 fps</option>
+                <option value="30" selected>30 fps（推荐）</option>
+              </select>
+            </div>
+            <div class="field"><label for="live-bitrate">视频码率</label>
+              <select class="app-select" id="live-bitrate">
+                <option value="1500">1500 kbps（标清）</option>
+                <option value="2500" selected>2500 kbps（推荐）</option>
+                <option value="4000">4000 kbps（高清）</option>
+                <option value="6000">6000 kbps（超清）</option>
+              </select>
+            </div>
+            <div class="field"><label for="live-audio">音频</label>
+              <select class="app-select" id="live-audio">
+                <option value="none">无音频</option>
+                <option value="system">系统声音</option>
+                <option value="mic">麦克风</option>
+                <option value="both">麦克风 + 系统声音</option>
+              </select>
+            </div>
+            <div class="field" style="grid-column: 1 / span 2;">
+              <label></label>
+              <label class="radio"><input type="checkbox" id="live-mouse" checked> 画面包含鼠标指针（摄像头除外）</label>
+            </div>
+          </div>
+          <div class="live-hint" id="audio-hint">正在检查音频环境...</div>
+          <div class="live-hint">输出 H.264 视频 + AAC 128 kbps 音频，FLV 封装推流，关键帧间隔 2 秒。分辨率与原始画面比例不同时会等比缩放并加黑边。</div>
+          <div class="live-actions">
+            <button class="app-btn primary live-btn-big" id="btn-start">开始直播</button>
+            <button class="app-btn danger live-btn-big" id="btn-stop" disabled>停止直播</button>
+            <span class="spacer"></span>
+            <span class="app-hint" id="action-hint"></span>
+          </div>
+        </div>
+        <div class="live-section">
+          <div class="section-label">直播状态</div>
+          <div class="status-head">
+            <span class="live-dot" id="live-dot"></span>
+            <span class="status-text" id="state-text">就绪</span>
+            <span class="timer" id="live-timer">00:00</span>
+          </div>
+          <div class="target-path" id="target-path"></div>
+          <div class="live-hint" id="state-detail">选择直播画面并填写推流地址后点击“开始直播”。</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="common/okde.js"></script>
+<script src="live.js"></script>
+</body>
+</html>
