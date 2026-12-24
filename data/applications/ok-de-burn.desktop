@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=光盘刻录
+Name[en]=Disc Burner
+Comment=将 ISO 镜像或文件夹刻录到光盘
+Exec=ok-de-burn
+Icon=media-optical
+Terminal=false
+Categories=Utility;DiscBurning;

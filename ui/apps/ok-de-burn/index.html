@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de 光盘刻录</title>
+<link rel="stylesheet" href="common/okde.css">
+<link rel="stylesheet" href="common/apps.css">
+<style>
+  .burn-body { flex: 1 1 auto; min-height: 0; display: flex; gap: 8px; padding: 8px; overflow: hidden; background: #efeee9; }
+  .burn-card { background: #fbfaf6; border: 1px solid #b9b5aa; display: flex; flex-direction: column; min-height: 0; }
+  .burn-devices { flex: 0 0 260px; }
+  .burn-options { flex: 1 1 auto; min-width: 0; overflow: auto; }
+  .burn-section-title { background: linear-gradient(#e8e6df, #d6d3cb); border-bottom: 1px solid #b9b5aa; padding: 4px 8px; font-weight: bold; color: #1f4f86; }
+  .device-list { flex: 1 1 auto; overflow: auto; padding: 6px; }
+  .device-item { border: 1px solid #c9c5bc; background: #fff; padding: 7px 8px; margin-bottom: 5px; cursor: pointer; border-radius: 2px; }
+  .device-item:hover { background: #eef4fb; border-color: #8fb6dc; }
+  .device-item.selected { background: #d5e6f7; border-color: #2f6fb3; box-shadow: inset 2px 0 0 #2f6fb3; }
+  .device-name { font-weight: bold; color: #1b3f66; }
+  .device-model { font-size: 12px; color: #555; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .device-status { display: inline-block; margin-top: 4px; font-size: 11px; padding: 1px 5px; border-radius: 2px; background: #e8e6df; color: #555; }
+  .device-status.ready { background: #dcefdc; color: #286b32; }
+  .device-status.no_disc, .device-status.tray_open { background: #f6e5c7; color: #7a5010; }
+  .device-status.mounted { background: #f5d4cf; color: #8e2a20; }
+  .device-detail { border-top: 1px solid #c9c5bc; background: #f2f0ea; padding: 7px 9px; font-size: 12px; line-height: 1.65; color: #333; min-height: 72px; }
+  .burn-form { padding: 10px 12px; }
+  .burn-form .app-row > label { min-width: 76px; }
+  .source-tabs { display: flex; gap: 14px; margin: 2px 0 9px 0; }
+  .radio { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+  .opt-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 14px; margin-top: 8px; }
+  .opt-row { display: flex; align-items: center; gap: 6px; }
+  .opt-row > label { flex: 0 0 64px; color: #333; }
+  .opt-row .app-select, .opt-row .app-input { flex: 1 1 auto; min-width: 0; }
+  .checks { margin-top: 10px; padding: 7px 8px; background: #f2f0ea; border: 1px solid #d0ccc3; display: flex; flex-direction: column; gap: 5px; }
+  .checks label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+  .action-row { display: flex; align-items: center; gap: 6px; margin-top: 11px; }
+  .action-row .spacer { flex: 1 1 auto; }
+  .app-btn.big { padding: 6px 16px; font-weight: bold; }
+  .app-btn:disabled { color: #999; cursor: default; background: #e7e5df; border-color: #b9b5aa; }
+  .app-btn.primary:disabled { color: #e5e5e5; background: #a9bdd2; border-color: #8aa0b8; }
+  .burn-progress { flex: 0 0 188px; display: flex; flex-direction: column; padding: 7px 9px 8px 9px; background: #e8e6df; border-top: 1px solid #b9b5aa; min-height: 0; }
+  .progress-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px; }
+  .progress-head #state-text { font-weight: bold; color: #1f4f86; }
+  .progress-head #progress-pct { font-family: var(--mono); font-size: 12px; color: #333; }
+  .progress-track { height: 16px; background: #fff; border: 1px solid #9a968d; padding: 1px; }
+  .progress-fill { height: 100%; width: 0%; background: repeating-linear-gradient(90deg, #4f94d8 0px, #4f94d8 10px, #3a7ec3 10px, #3a7ec3 12px); transition: width .15s linear; }
+  .progress-fill.active { background: repeating-linear-gradient(90deg, #4f94d8 0px, #4f94d8 10px, #3a7ec3 10px, #3a7ec3 12px); }
+  #burn-log { flex: 1 1 auto; min-height: 0; margin: 6px 0 0 0; padding: 4px 6px; background: #1e2226; color: #dfe8dd; border: 1px solid #555; font-family: var(--mono); font-size: 11px; line-height: 1.45; overflow: auto; white-space: pre-wrap; word-break: break-all; user-select: text; -webkit-user-select: text; }
+  #overlay { position: absolute; left: 0; top: 0; right: 0; bottom: 0; background: rgba(0,0,0,.25); display: none; align-items: center; justify-content: center; z-index: 30; }
+  #dialog { width: 560px; max-width: 90%; height: 400px; background: var(--window-bg); border: 1px solid #5e5c56; box-shadow: 3px 3px 0 rgba(0,0,0,.35); display: flex; flex-direction: column; }
+  #dialog .window-body { padding: 8px; }
+  #dialog-list { flex: 1 1 auto; overflow: auto; background: #fff; border: 1px solid #9a968d; }
+  #dialog-list .ditem { padding: 4px 8px; border-bottom: 1px solid #eeece6; cursor: pointer; display: flex; align-items: center; gap: 6px; }
+  #dialog-list .ditem:hover { background: #eef4fb; }
+  #dialog-list .ditem .dname { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #dialog-list .ditem .dsize { color: #777; font-size: 12px; }
+  .hint-warn { color: #8a5a00; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title">光盘刻录</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body" style="padding:0; gap:0;">
+    <div class="app-toolbar">
+      <button class="app-btn" id="btn-refresh">刷新光驱</button>
+      <span class="spacer"></span>
+      <span id="tool-hint" class="app-hint"></span>
+    </div>
+    <div class="burn-body">
+      <div class="burn-card burn-devices">
+        <div class="burn-section-title">光盘驱动器</div>
+        <div class="device-list" id="device-list"><div class="app-empty">正在检测...</div></div>
+        <div class="device-detail" id="device-detail">未选择光驱</div>
+      </div>
+      <div class="burn-card burn-options">
+        <div class="burn-section-title">刻录设置</div>
+        <div class="burn-form">
+          <div class="source-tabs">
+            <label class="radio"><input type="radio" name="source-mode" value="iso" checked> ISO 镜像</label>
+            <label class="radio"><input type="radio" name="source-mode" value="folder"> 文件夹（临时生成 ISO）</label>
+          </div>
+          <div class="app-row">
+            <label id="path-label" for="source-path">镜像文件</label>
+            <input class="app-input" id="source-path" type="text" placeholder="选择或输入 .iso 文件路径">
+            <button class="app-btn" id="btn-browse">浏览...</button>
+          </div>
+          <div class="app-hint" id="source-info">支持 ISO / IMG 镜像；也可直接输入完整路径。</div>
+          <div class="opt-grid">
+            <div class="opt-row"><label for="speed">刻录速度</label>
+              <select class="app-select" id="speed">
+                <option value="0">自动（推荐）</option>
+                <option value="2">2x</option>
+                <option value="4">4x</option>
+                <option value="8">8x</option>
+                <option value="16">16x</option>
+                <option value="24">24x</option>
+                <option value="48">48x</option>
+              </select>
+            </div>
+            <div class="opt-row"><label for="write-mode">写入模式</label>
+              <select class="app-select" id="write-mode">
+                <option value="auto">自动（推荐）</option>
+                <option value="dao">DAO / SAO</option>
+                <option value="tao">TAO</option>
+              </select>
+            </div>
+            <div class="opt-row" id="label-row" style="display:none; grid-column: 1 / span 2;">
+              <label for="volume-label">光盘卷标</label>
+              <input class="app-input" id="volume-label" maxlength="32" placeholder="默认使用文件夹名，最多 32 字符">
+            </div>
+          </div>
+          <div class="checks">
+            <label><input type="checkbox" id="opt-dummy"> 模拟刻录（不开启激光，仅测试写入流程）</label>
+            <label><input type="checkbox" id="opt-eject" checked> 刻录完成后弹出光盘</label>
+          </div>
+          <div class="action-row">
+            <button class="app-btn primary big" id="btn-burn">开始刻录</button>
+            <button class="app-btn danger" id="btn-cancel" disabled>取消</button>
+            <span class="spacer"></span>
+            <button class="app-btn" id="btn-erase">擦除可重写光盘...</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="burn-progress">
+      <div class="progress-head">
+        <span id="state-text">就绪</span>
+        <span id="progress-pct">0%</span>
+      </div>
+      <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+      <pre id="burn-log"></pre>
+    </div>
+  </div>
+  <div id="overlay">
+    <div id="dialog">
+      <div class="titlebar"><span class="title" id="dialog-title">选择 ISO 镜像</span>
+        <span class="win-btns"><button class="win-btn close" id="dialog-close">×</button></span></div>
+      <div class="window-body">
+        <div class="app-row" style="margin-bottom:4px;">
+          <button class="app-btn" id="dialog-up">上一级</button>
+          <button class="app-btn" id="dialog-home">主目录</button>
+          <input class="app-input" id="dialog-path" type="text">
+          <button class="app-btn" id="dialog-go">转到</button>
+        </div>
+        <div id="dialog-list"></div>
+        <div class="app-row" style="margin-top:6px; margin-bottom:0;">
+          <button class="app-btn primary" id="dialog-pick" style="display:none;">选择当前文件夹</button>
+          <span class="app-hint" id="dialog-hint"></span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="common/okde.js"></script>
+<script src="burn.js"></script>
+</body>
+</html>

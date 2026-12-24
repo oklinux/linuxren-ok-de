@@ -72,7 +72,7 @@ install_subdir('ui', install_dir: get_option('datadir') / 'ok-de')
 okde_apps = [
   'ok-de-settings', 'ok-de-editor', 'ok-de-browser', 'ok-de-calculator',
   'ok-de-calendar', 'ok-de-video', 'ok-de-music', 'ok-de-mail', 'ok-de-paint',
-  'ok-de-games-doudizhu', 'ok-de-games-shark', 'ok-de-games-house',
+  'ok-de-burn', 'ok-de-games-doudizhu', 'ok-de-games-shark', 'ok-de-games-house',
 ]
 
 okde_common_ui = files(
@@ -119,6 +119,7 @@ okde_desktop_files = files(
   'data/applications/ok-de-games-shark.desktop',
   'data/applications/ok-de-games-house.desktop',
   'data/applications/ok-de-screenshot.desktop',
+  'data/applications/ok-de-burn.desktop',
 )
 install_data(okde_desktop_files,
   install_dir: get_option('datadir') / 'applications')

@@ -269,6 +269,7 @@ static const char *surface_title(const char *kind)
     if (strcmp(kind, "ok-de-settings") == 0) return "ok-de 设置中心";
     if (strcmp(kind, "ok-de-calculator") == 0) return "ok-de 计算器";
     if (strcmp(kind, "ok-de-paint") == 0) return "ok-de 画图";
+    if (strcmp(kind, "ok-de-burn") == 0) return "ok-de 光盘刻录";
     if (strcmp(kind, "ok-de-editor") == 0) return "ok-de 文本编辑器";
     if (strcmp(kind, "ok-de-calendar") == 0) return "ok-de 日历";
     if (strcmp(kind, "ok-de-browser") == 0) return "ok-de 浏览器";

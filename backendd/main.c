@@ -6,7 +6,9 @@
 #include "../common/okde_glib.h"
 #include "../common/okde_json.h"
 #include <pty.h>
+#include <ctype.h>
 #include <dirent.h>
+#include <limits.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -26,6 +28,7 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include <linux/cdrom.h>
 
 #include "../common/okde_rpc.h"
 
@@ -1553,6 +1556,674 @@ static json_object *session_call(const char *method, json_object *params,
 }
 
 /* ------------------------------------------------------------------ */
+/* Optical disc burning                                               */
+/* ------------------------------------------------------------------ */
+
+struct burn_job {
+    int active;
+    int canceled;
+    pid_t pid;
+    unsigned long seq;
+    char job_id[48];
+    char mode[16];
+    char *path;
+    char *device;
+    char *label;
+    int speed;
+    char write_mode[16];
+    int dummy;
+    int eject;
+    char erase_mode[16];
+    char *temp_iso;
+    int percent;
+    char state[24];
+    char last_message[512];
+};
+
+static struct burn_job g_burn = {0};
+static pthread_mutex_t g_burn_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static char *burn_find_program(const char *name)
+{
+    const char *path = getenv("PATH");
+    if (!path || !*path) path = "/usr/local/bin:/usr/bin:/bin";
+    char *copy = g_strdup(path);
+    char *save = NULL;
+    char *found = NULL;
+    for (char *dir = strtok_r(copy, ":", &save); dir; dir = strtok_r(NULL, ":", &save)) {
+        char *cand = g_strdup_printf("%s/%s", *dir ? dir : ".", name);
+        if (access(cand, X_OK) == 0) { found = cand; break; }
+        g_free(cand);
+    }
+    g_free(copy);
+    return found;
+}
+
+static int burn_device_name_ok(const char *dev)
+{
+    if (!dev || strncmp(dev, "/dev/sr", 7) != 0) return 0;
+    const char *p = dev + 7;
+    if (!*p) return 0;
+    while (*p) {
+        if (!isdigit((unsigned char)*p)) return 0;
+        p++;
+    }
+    return 1;
+}
+
+static int burn_device_mounted(const char *dev)
+{
+    FILE *f = fopen("/proc/self/mounts", "r");
+    if (!f) return 0;
+    char line[2048];
+    int mounted = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char *sp = strchr(line, ' ');
+        if (!sp) continue;
+        *sp = '\0';
+        if (strcmp(line, dev) == 0) { mounted = 1; break; }
+    }
+    fclose(f);
+    return mounted;
+}
+
+static char *burn_read_text_file(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return NULL;
+    char buf[512];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ' || buf[n - 1] == '\t'))
+        n--;
+    buf[n] = '\0';
+    return n ? g_strdup(buf) : NULL;
+}
+
+static const char *burn_media_status(const char *dev)
+{
+    int fd = open(dev, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return "unknown";
+    int st = ioctl(fd, CDROM_DRIVE_STATUS, CDSL_CURRENT);
+    close(fd);
+    switch (st) {
+    case CDS_DISC_OK: return "ready";
+    case CDS_NO_DISC: return "no_disc";
+    case CDS_TRAY_OPEN: return "tray_open";
+    case CDS_DRIVE_NOT_READY: return "not_ready";
+    default: return "unknown";
+    }
+}
+
+static int burn_dev_name_cmp(const void *a, const void *b)
+{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static json_object *burn_devices(void)
+{
+    json_object *res = json_object_new_object();
+    json_object *arr = json_object_new_array();
+    char *names[64];
+    int nnames = 0;
+    DIR *d = opendir("/dev");
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL && nnames < 64) {
+            const char *name = ent->d_name;
+            if (strncmp(name, "sr", 2) != 0) continue;
+            int valid = name[2] != '\0';
+            for (const char *p = name + 2; *p; p++)
+                if (!isdigit((unsigned char)*p)) { valid = 0; break; }
+            char devpath[160];
+            snprintf(devpath, sizeof(devpath), "/dev/%.64s", name);
+            struct stat st;
+            if (valid && stat(devpath, &st) == 0 && S_ISBLK(st.st_mode))
+                names[nnames++] = g_strdup(name);
+        }
+        closedir(d);
+    }
+    qsort(names, (size_t)nnames, sizeof(names[0]), burn_dev_name_cmp);
+    for (int i = 0; i < nnames; i++) {
+        char devpath[128], base[256];
+        snprintf(devpath, sizeof(devpath), "/dev/%s", names[i]);
+        snprintf(base, sizeof(base), "/sys/block/%s", names[i]);
+        char *vp = g_strdup_printf("%s/device/vendor", base);
+        char *mp = g_strdup_printf("%s/device/model", base);
+        char *sp = g_strdup_printf("%s/size", base);
+        char *vendor = burn_read_text_file(vp);
+        char *model = burn_read_text_file(mp);
+        char *size_s = burn_read_text_file(sp);
+        g_free(vp); g_free(mp); g_free(sp);
+        unsigned long long sectors = size_s ? strtoull(size_s, NULL, 10) : 0;
+        json_object *o = json_object_new_object();
+        json_object_object_add(o, "path", json_object_new_string(devpath));
+        json_object_object_add(o, "name", json_object_new_string(names[i]));
+        json_object_object_add(o, "vendor", json_object_new_string(vendor ? vendor : ""));
+        json_object_object_add(o, "model", json_object_new_string(model ? model : ""));
+        char display[256];
+        if (vendor && model) snprintf(display, sizeof(display), "%s %s", vendor, model);
+        else if (model) snprintf(display, sizeof(display), "%s", model);
+        else snprintf(display, sizeof(display), "%s", names[i]);
+        json_object_object_add(o, "displayName", json_object_new_string(display));
+        json_object_object_add(o, "capacity", json_object_new_int64((int64_t)(sectors * 512ULL)));
+        json_object_object_add(o, "status", json_object_new_string(burn_media_status(devpath)));
+        json_object_object_add(o, "mounted", json_object_new_boolean(burn_device_mounted(devpath)));
+        json_object_array_add(arr, o);
+        g_free(vendor);
+        g_free(model);
+        g_free(size_s);
+        g_free(names[i]);
+    }
+    json_object_object_add(res, "devices", arr);
+    char *wodim = burn_find_program("wodim");
+    char *geniso = burn_find_program("genisoimage");
+    char *mkiso = burn_find_program("mkisofs");
+    json_object_object_add(res, "hasWodim", json_object_new_boolean(wodim != NULL));
+    json_object_object_add(res, "hasGenisoimage", json_object_new_boolean(geniso != NULL || mkiso != NULL));
+    json_object_object_add(res, "wodimPath", json_object_new_string(wodim ? wodim : ""));
+    g_free(wodim); g_free(geniso); g_free(mkiso);
+    return res;
+}
+
+static void burn_emit(const char *job_id, const char *state, int percent,
+                      const char *line, const char *message, int exit_code)
+{
+    json_object *p = json_object_new_object();
+    json_object_object_add(p, "jobId", json_object_new_string(job_id ? job_id : ""));
+    json_object_object_add(p, "state", json_object_new_string(state ? state : ""));
+    json_object_object_add(p, "percent", json_object_new_int(percent));
+    if (line) json_object_object_add(p, "line", json_object_new_string(line));
+    if (message) json_object_object_add(p, "message", json_object_new_string(message));
+    if (exit_code != INT_MIN) json_object_object_add(p, "exitCode", json_object_new_int(exit_code));
+    broadcast_event("burn.event", p);
+}
+
+static void burn_emit_state(const char *state, int percent, const char *message)
+{
+    char id[48];
+    pthread_mutex_lock(&g_burn_mu);
+    if (state) g_strlcpy(g_burn.state, state, sizeof(g_burn.state));
+    if (percent >= 0) g_burn.percent = percent;
+    if (message) g_strlcpy(g_burn.last_message, message, sizeof(g_burn.last_message));
+    g_strlcpy(id, g_burn.job_id, sizeof(id));
+    int pct = g_burn.percent;
+    pthread_mutex_unlock(&g_burn_mu);
+    burn_emit(id, state, pct, NULL, message, INT_MIN);
+}
+
+static int burn_line_percent(const char *line)
+{
+    const char *mb = strstr(line, " MB written");
+    if (!mb) return -1;
+    const char *of = NULL;
+    for (const char *q = line; q + 4 <= mb; q++) {
+        if (strncmp(q, " of ", 4) == 0) { of = q; break; }
+    }
+    if (!of) return -1;
+    const char *start = of;
+    while (start > line && (isdigit((unsigned char)start[-1]) || start[-1] == ' ')) start--;
+    long a = strtol(start, NULL, 10);
+    long b = strtol(of + 4, NULL, 10);
+    if (b <= 0 || a < 0) return -1;
+    int pct = (int)((a * 100 + b / 2) / b);
+    if (pct < 0) pct = 0;
+    if (pct > 99) pct = 99;
+    return pct;
+}
+
+static void burn_log_line(const char *job_id, const char *state, int parse_progress, const char *raw)
+{
+    char line[1024];
+    g_strlcpy(line, raw ? raw : "", sizeof(line));
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t'))
+        line[--len] = '\0';
+    if (!len) return;
+    int pct = parse_progress ? burn_line_percent(line) : -1;
+    int out_pct;
+    char id[48];
+    pthread_mutex_lock(&g_burn_mu);
+    if (pct >= 0) g_burn.percent = pct;
+    if (state && *state) g_strlcpy(g_burn.state, state, sizeof(g_burn.state));
+    g_strlcpy(g_burn.last_message, line, sizeof(g_burn.last_message));
+    out_pct = g_burn.percent;
+    g_strlcpy(id, job_id, sizeof(id));
+    pthread_mutex_unlock(&g_burn_mu);
+    burn_emit(id, state, out_pct, line, NULL, INT_MIN);
+}
+
+static int burn_is_canceled(void)
+{
+    pthread_mutex_lock(&g_burn_mu);
+    int c = g_burn.canceled;
+    pthread_mutex_unlock(&g_burn_mu);
+    return c;
+}
+
+/* Returns child exit status, 127 on spawn failure, -2 if canceled. */
+static int burn_run_cmd(char *const argv[], const char *state, int parse_progress)
+{
+    char id[48];
+    pthread_mutex_lock(&g_burn_mu);
+    g_strlcpy(id, g_burn.job_id, sizeof(id));
+    pthread_mutex_unlock(&g_burn_mu);
+    if (burn_is_canceled()) return -2;
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return 127;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]); close(pipefd[1]);
+        return 127;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        setpgid(0, 0);
+        dup2(pipefd[1], STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        close(pipefd[1]);
+        execvp(argv[0], argv);
+        fprintf(stderr, "无法执行 %s: %s\n", argv[0], strerror(errno));
+        _exit(127);
+    }
+    close(pipefd[1]);
+    setpgid(pid, pid);
+    pthread_mutex_lock(&g_burn_mu);
+    g_burn.pid = pid;
+    int already_canceled = g_burn.canceled;
+    pthread_mutex_unlock(&g_burn_mu);
+    if (already_canceled) kill(-pid, SIGTERM);
+
+    char chunk[4096];
+    char line[2048];
+    size_t llen = 0;
+    for (;;) {
+        ssize_t n = read(pipefd[0], chunk, sizeof(chunk));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        for (ssize_t i = 0; i < n; i++) {
+            char ch = chunk[i];
+            if (ch == '\r') {
+                if (llen > 0) {
+                    line[llen] = '\0';
+                    burn_log_line(id, state, parse_progress, line);
+                    llen = 0;
+                }
+                continue;
+            }
+            if (ch == '\n') {
+                line[llen] = '\0';
+                burn_log_line(id, state, parse_progress, line);
+                llen = 0;
+            } else if (llen + 1 < sizeof(line)) {
+                line[llen++] = ch;
+            } else {
+                line[llen] = '\0';
+                burn_log_line(id, state, parse_progress, line);
+                llen = 0;
+            }
+        }
+    }
+    if (llen > 0) {
+        line[llen] = '\0';
+        burn_log_line(id, state, parse_progress, line);
+    }
+    close(pipefd[0]);
+    int status = 0;
+    pid_t w;
+    do { w = waitpid(pid, &status, 0); } while (w < 0 && errno == EINTR);
+    pthread_mutex_lock(&g_burn_mu);
+    g_burn.pid = 0;
+    pthread_mutex_unlock(&g_burn_mu);
+    if (burn_is_canceled()) return -2;
+    if (w < 0) return 127;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
+}
+
+static gpointer burn_job_thread(gpointer data)
+{
+    (void)data;
+    char mode[16], device[128], write_mode[16], erase_mode[16];
+    char pathbuf[PATH_MAX], label[64];
+    int speed, dummy, eject;
+    char id[48];
+    pthread_mutex_lock(&g_burn_mu);
+    g_strlcpy(id, g_burn.job_id, sizeof(id));
+    unsigned long seq = g_burn.seq;
+    g_strlcpy(mode, g_burn.mode, sizeof(mode));
+    g_strlcpy(device, g_burn.device ? g_burn.device : "", sizeof(device));
+    g_strlcpy(write_mode, g_burn.write_mode, sizeof(write_mode));
+    g_strlcpy(erase_mode, g_burn.erase_mode, sizeof(erase_mode));
+    g_strlcpy(pathbuf, g_burn.path ? g_burn.path : "", sizeof(pathbuf));
+    g_strlcpy(label, g_burn.label ? g_burn.label : "OK_DE_DATA", sizeof(label));
+    speed = g_burn.speed;
+    dummy = g_burn.dummy;
+    eject = g_burn.eject;
+    pthread_mutex_unlock(&g_burn_mu);
+
+    char *temp_iso = NULL;
+    int rc = 0;
+    int canceled = 0;
+    char failmsg[640];
+    failmsg[0] = '\0';
+
+    if (burn_is_canceled()) canceled = 1;
+
+    if (!canceled && strcmp(mode, "folder") == 0) {
+        temp_iso = g_strdup_printf("/tmp/ok-de-burn-%d-%lu.iso", (int)getpid(), seq);
+        char *gen = burn_find_program("genisoimage");
+        if (!gen) gen = burn_find_program("mkisofs");
+        if (!gen) {
+            snprintf(failmsg, sizeof(failmsg), "未找到 genisoimage 或 mkisofs");
+            rc = 127;
+        } else {
+            burn_emit_state("generating", 0, "正在生成临时 ISO 镜像...");
+            char *argv[] = {
+                gen, (char *)"-quiet", (char *)"-J", (char *)"-R",
+                (char *)"-V", label, (char *)"-o", temp_iso, pathbuf, NULL
+            };
+            rc = burn_run_cmd(argv, "generating", 0);
+            g_free(gen);
+            if (rc == -2) canceled = 1;
+            else if (rc != 0) {
+                int has_msg = 0;
+                char last[512];
+                pthread_mutex_lock(&g_burn_mu);
+                g_strlcpy(last, g_burn.last_message, sizeof(last));
+                pthread_mutex_unlock(&g_burn_mu);
+                has_msg = last[0] != '\0';
+                snprintf(failmsg, sizeof(failmsg), "生成临时 ISO 镜像失败%s%s",
+                         has_msg ? "：" : "", has_msg ? last : "");
+            } else {
+                struct stat st;
+                if (stat(temp_iso, &st) != 0 || st.st_size <= 0) {
+                    snprintf(failmsg, sizeof(failmsg), "生成的临时 ISO 镜像为空");
+                    rc = 1;
+                }
+            }
+        }
+    }
+
+    if (!canceled && rc == 0 && strcmp(mode, "erase") == 0) {
+        if (burn_is_canceled()) canceled = 1;
+        char *wodim = burn_find_program("wodim");
+        if (!wodim) {
+            snprintf(failmsg, sizeof(failmsg), "未找到 wodim，请安装 cdrkit");
+            rc = 127;
+        } else {
+            char devarg[160], blankarg[64];
+            snprintf(devarg, sizeof(devarg), "dev=%s", device);
+            snprintf(blankarg, sizeof(blankarg), "blank=%s", erase_mode[0] ? erase_mode : "fast");
+            burn_emit_state("erasing", 0, "正在擦除可重写光盘...");
+            char *argv[] = { wodim, devarg, (char *)"-v", blankarg, NULL };
+            rc = burn_run_cmd(argv, "erasing", 0);
+            g_free(wodim);
+            if (rc == -2) canceled = 1;
+            else if (rc != 0) {
+                char last[512];
+                pthread_mutex_lock(&g_burn_mu);
+                g_strlcpy(last, g_burn.last_message, sizeof(last));
+                pthread_mutex_unlock(&g_burn_mu);
+                snprintf(failmsg, sizeof(failmsg), "擦除失败%s%s", last[0] ? "：" : "", last);
+            }
+        }
+    } else if (!canceled && rc == 0) {
+        if (burn_is_canceled()) canceled = 1;
+        char *wodim = burn_find_program("wodim");
+        if (!wodim) {
+            snprintf(failmsg, sizeof(failmsg), "未找到 wodim，请安装 cdrkit");
+            rc = 127;
+        } else {
+            const char *iso = (strcmp(mode, "folder") == 0) ? temp_iso : pathbuf;
+            char *argv[16];
+            int ac = 0;
+            char devarg[160], speedarg[32];
+            snprintf(devarg, sizeof(devarg), "dev=%s", device);
+            argv[ac++] = wodim;
+            argv[ac++] = devarg;
+            argv[ac++] = (char *)"-v";
+            if (speed > 0) {
+                snprintf(speedarg, sizeof(speedarg), "speed=%d", speed);
+                argv[ac++] = speedarg;
+            }
+            if (strcmp(write_mode, "dao") == 0) argv[ac++] = (char *)"-dao";
+            else if (strcmp(write_mode, "tao") == 0) argv[ac++] = (char *)"-tao";
+            if (dummy) argv[ac++] = (char *)"-dummy";
+            if (eject) argv[ac++] = (char *)"-eject";
+            argv[ac++] = (char *)iso;
+            argv[ac] = NULL;
+            burn_emit_state("burning", 0, dummy ? "正在模拟刻录..." : "正在写入光盘...");
+            rc = burn_run_cmd(argv, "burning", 1);
+            g_free(wodim);
+            if (rc == -2) canceled = 1;
+            else if (rc != 0) {
+                char last[512];
+                pthread_mutex_lock(&g_burn_mu);
+                g_strlcpy(last, g_burn.last_message, sizeof(last));
+                pthread_mutex_unlock(&g_burn_mu);
+                snprintf(failmsg, sizeof(failmsg), "刻录失败%s%s", last[0] ? "：" : "", last);
+            }
+        }
+    }
+
+    if (canceled) rc = -2;
+    if (temp_iso) {
+        unlink(temp_iso);
+        g_free(temp_iso);
+    }
+    const char *final_state = canceled ? "canceled" : (rc == 0 ? "done" : "failed");
+    const char *final_msg;
+    if (canceled) final_msg = "已取消";
+    else if (rc == 0) {
+        if (strcmp(mode, "erase") == 0) final_msg = dummy ? "模拟擦除完成" : "光盘擦除完成";
+        else final_msg = dummy ? "模拟刻录完成（未写入激光）" : "刻录完成";
+    } else final_msg = failmsg[0] ? failmsg : "操作失败";
+
+    pthread_mutex_lock(&g_burn_mu);
+    g_burn.active = 0;
+    g_burn.pid = 0;
+    g_burn.canceled = 0;
+    g_burn.temp_iso = NULL;
+    g_burn.percent = rc == 0 ? 100 : g_burn.percent;
+    g_strlcpy(g_burn.state, final_state, sizeof(g_burn.state));
+    g_strlcpy(g_burn.last_message, final_msg, sizeof(g_burn.last_message));
+    int final_pct = g_burn.percent;
+    g_free(g_burn.path); g_burn.path = NULL;
+    g_free(g_burn.device); g_burn.device = NULL;
+    g_free(g_burn.label); g_burn.label = NULL;
+    pthread_mutex_unlock(&g_burn_mu);
+
+    burn_emit(id, final_state, final_pct, NULL, final_msg, rc);
+    return NULL;
+}
+
+static int burn_validate_device(json_object *params, char **err_code, char **err_msg)
+{
+    const char *device = param_str(params, "device");
+    if (!device || !burn_device_name_ok(device)) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "无效的光驱设备");
+        return 0;
+    }
+    struct stat st;
+    if (stat(device, &st) != 0 || !S_ISBLK(st.st_mode)) {
+        set_error(err_code, err_msg, "NO_DEVICE", "光驱设备不存在");
+        return 0;
+    }
+    if (burn_device_mounted(device)) {
+        set_error(err_code, err_msg, "BUSY", "光驱已挂载，请先卸载光盘");
+        return 0;
+    }
+    return 1;
+}
+
+static void burn_sanitize_label(const char *src, const char *fallback, char *dst, size_t dstsz)
+{
+    if (!src || !*src) src = fallback ? fallback : "";
+    size_t j = 0;
+    for (const char *p = src; *p && j + 1 < dstsz && j < 32; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c >= 32 && c < 127) dst[j++] = (char)c;
+        else if (c >= 0x80) dst[j++] = (char)c;
+    }
+    while (j > 0 && dst[j - 1] == ' ') j--;
+    dst[j] = '\0';
+    if (j == 0) g_strlcpy(dst, "OK_DE_DATA", dstsz);
+}
+
+static json_object *burn_start(json_object *params, char **err_code, char **err_msg)
+{
+    if (!burn_validate_device(params, err_code, err_msg)) return NULL;
+    const char *mode = param_str(params, "mode");
+    if (!mode || !*mode) mode = "iso";
+    if (strcmp(mode, "iso") != 0 && strcmp(mode, "folder") != 0) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "mode 只能是 iso 或 folder");
+        return NULL;
+    }
+    const char *path = param_str(params, "path");
+    if (!path || !*path) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "请选择要刻录的镜像或文件夹");
+        return NULL;
+    }
+    if (!path_allowed(path)) {
+        set_error(err_code, err_msg, "AUTH_DENIED", "路径不在允许范围内");
+        return NULL;
+    }
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        set_error(err_code, err_msg, "NOT_FOUND", g_strerror(errno));
+        return NULL;
+    }
+    if (strcmp(mode, "iso") == 0) {
+        if (!S_ISREG(st.st_mode)) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "镜像不是普通文件");
+            return NULL;
+        }
+        if (st.st_size <= 0) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "镜像文件为空");
+            return NULL;
+        }
+    } else if (!S_ISDIR(st.st_mode)) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "请选择文件夹");
+        return NULL;
+    }
+    int speed = param_int(params, "speed", 0);
+    if (speed < 0 || speed > 64) speed = 0;
+    const char *wm = param_str(params, "writeMode");
+    if (!wm || (strcmp(wm, "dao") != 0 && strcmp(wm, "tao") != 0)) wm = "auto";
+    const char *label_param = param_str(params, "label");
+    char *base = g_path_get_basename(path);
+    char label[64];
+    burn_sanitize_label(label_param, base, label, sizeof(label));
+    g_free(base);
+
+    const char *device = param_str(params, "device");
+    pthread_mutex_lock(&g_burn_mu);
+    if (g_burn.active) {
+        pthread_mutex_unlock(&g_burn_mu);
+        set_error(err_code, err_msg, "BUSY", "已有刻录任务正在进行");
+        return NULL;
+    }
+    g_burn.active = 1;
+    g_burn.canceled = 0;
+    g_burn.pid = 0;
+    g_burn.seq++;
+    snprintf(g_burn.job_id, sizeof(g_burn.job_id), "burn-%lu-%ld", g_burn.seq, (long)time(NULL));
+    g_strlcpy(g_burn.mode, mode, sizeof(g_burn.mode));
+    g_free(g_burn.path); g_burn.path = g_strdup(path);
+    g_free(g_burn.device); g_burn.device = g_strdup(device);
+    g_free(g_burn.label); g_burn.label = g_strdup(label);
+    g_burn.speed = speed;
+    g_strlcpy(g_burn.write_mode, wm, sizeof(g_burn.write_mode));
+    g_burn.dummy = param_bool(params, "dummy", FALSE);
+    g_burn.eject = param_bool(params, "eject", FALSE);
+    g_burn.erase_mode[0] = '\0';
+    g_burn.percent = 0;
+    g_strlcpy(g_burn.state, "starting", sizeof(g_burn.state));
+    g_burn.last_message[0] = '\0';
+    char jobid[48];
+    g_strlcpy(jobid, g_burn.job_id, sizeof(jobid));
+    pthread_mutex_unlock(&g_burn_mu);
+
+    GThread *th = g_thread_new("okde-burn", burn_job_thread, NULL);
+    g_thread_unref(th);
+    json_object *res = json_object_new_object();
+    json_object_object_add(res, "jobId", json_object_new_string(jobid));
+    return res;
+}
+
+static json_object *burn_erase(json_object *params, char **err_code, char **err_msg)
+{
+    if (!burn_validate_device(params, err_code, err_msg)) return NULL;
+    const char *em = param_str(params, "mode");
+    if (!em || strcmp(em, "all") != 0) em = "fast";
+    const char *device = param_str(params, "device");
+    pthread_mutex_lock(&g_burn_mu);
+    if (g_burn.active) {
+        pthread_mutex_unlock(&g_burn_mu);
+        set_error(err_code, err_msg, "BUSY", "已有刻录任务正在进行");
+        return NULL;
+    }
+    g_burn.active = 1;
+    g_burn.canceled = 0;
+    g_burn.pid = 0;
+    g_burn.seq++;
+    snprintf(g_burn.job_id, sizeof(g_burn.job_id), "burn-%lu-%ld", g_burn.seq, (long)time(NULL));
+    g_strlcpy(g_burn.mode, "erase", sizeof(g_burn.mode));
+    g_free(g_burn.path); g_burn.path = NULL;
+    g_free(g_burn.device); g_burn.device = g_strdup(device);
+    g_free(g_burn.label); g_burn.label = NULL;
+    g_burn.speed = 0;
+    g_burn.write_mode[0] = '\0';
+    g_burn.dummy = 0;
+    g_burn.eject = 0;
+    g_strlcpy(g_burn.erase_mode, em, sizeof(g_burn.erase_mode));
+    g_burn.percent = 0;
+    g_strlcpy(g_burn.state, "starting", sizeof(g_burn.state));
+    g_burn.last_message[0] = '\0';
+    char jobid[48];
+    g_strlcpy(jobid, g_burn.job_id, sizeof(jobid));
+    pthread_mutex_unlock(&g_burn_mu);
+
+    GThread *th = g_thread_new("okde-burn", burn_job_thread, NULL);
+    g_thread_unref(th);
+    json_object *res = json_object_new_object();
+    json_object_object_add(res, "jobId", json_object_new_string(jobid));
+    return res;
+}
+
+static json_object *burn_cancel(void)
+{
+    pthread_mutex_lock(&g_burn_mu);
+    int active = g_burn.active;
+    pid_t pid = active ? g_burn.pid : 0;
+    if (active) g_burn.canceled = 1;
+    pthread_mutex_unlock(&g_burn_mu);
+    if (pid > 0) kill(-pid, SIGTERM);
+    json_object *res = json_object_new_object();
+    json_object_object_add(res, "canceled", json_object_new_boolean(active));
+    return res;
+}
+
+static json_object *burn_status(void)
+{
+    pthread_mutex_lock(&g_burn_mu);
+    json_object *res = json_object_new_object();
+    json_object_object_add(res, "active", json_object_new_boolean(g_burn.active));
+    json_object_object_add(res, "jobId", json_object_new_string(g_burn.job_id));
+    json_object_object_add(res, "state", json_object_new_string(g_burn.state));
+    json_object_object_add(res, "percent", json_object_new_int(g_burn.percent));
+    json_object_object_add(res, "message", json_object_new_string(g_burn.last_message));
+    pthread_mutex_unlock(&g_burn_mu);
+    return res;
+}
+
+/* ------------------------------------------------------------------ */
 /* Request dispatch                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -1680,6 +2351,12 @@ static json_object *dispatch(const char *method, json_object *params,
     if (strcmp(method, "files.writeBase64") == 0) return files_write_base64(params, err_code, err_msg);
     if (strcmp(method, "appdata.load") == 0) return appdata_load(params, err_code, err_msg);
     if (strcmp(method, "appdata.save") == 0) return appdata_save(params, err_code, err_msg);
+
+    if (strcmp(method, "burn.devices") == 0) return burn_devices();
+    if (strcmp(method, "burn.status") == 0) return burn_status();
+    if (strcmp(method, "burn.start") == 0) return burn_start(params, err_code, err_msg);
+    if (strcmp(method, "burn.erase") == 0) return burn_erase(params, err_code, err_msg);
+    if (strcmp(method, "burn.cancel") == 0) return burn_cancel();
 
     if (strcmp(method, "terminal.open") == 0) return terminal_open(params, err_code, err_msg);
     if (strcmp(method, "terminal.input") == 0) return terminal_input(params, err_code, err_msg);
