@@ -286,6 +286,7 @@ static const char *surface_title(const char *kind)
     if (strcmp(kind, "ok-de-games-xiangqi") == 0) return "ok-de 象棋";
     if (strcmp(kind, "ok-de-games-gomoku") == 0) return "ok-de 五子棋";
     if (strcmp(kind, "ok-de-games-dj") == 0) return "ok-de 打碟机";
+    if (strcmp(kind, "ok-de-games-plane") == 0) return "ok-de 打飞机";
     if (*kind) return kind;
     return "ok-de";
 }

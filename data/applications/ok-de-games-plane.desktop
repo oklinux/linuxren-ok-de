@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=打飞机
+Name[en]=Sky Fighter
+Comment=竖版街机打飞机小游戏
+Exec=ok-de-games-plane
+Icon=applications-games
+Terminal=false
+Categories=Game;ArcadeGame;

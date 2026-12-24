@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de 打飞机</title>
+<link rel="stylesheet" href="common/okde.css">
+<link rel="stylesheet" href="common/apps.css">
+<style>
+  #wrap { padding: 0; gap: 0; position: relative; background: #071426; }
+  #stage { flex: 1 1 auto; display: flex; align-items: center; justify-content: center; overflow: hidden; padding: 6px; background: #0a1a30; }
+  #board { display: block; border: 1px solid #224a73; box-shadow: 0 4px 18px rgba(0,0,0,.55); cursor: crosshair; touch-action: none; }
+  #status { min-width: 150px; text-align: center; font-weight: bold; color: #1f4f86; }
+  #hint { font-size: 11px; color: #666; }
+  #wrap .app-toolbar { min-height: 38px; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title">打飞机</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body" id="wrap">
+    <div class="app-toolbar">
+      <button class="app-btn primary" id="btn-start">开始游戏</button>
+      <button class="app-btn" id="btn-reset">重置</button>
+      <span class="spacer"></span>
+      <span id="status" class="app-hint">点击开始游戏</span>
+      <span class="spacer"></span>
+      <span id="hint" class="app-hint">鼠标拖动 / 方向键 · 自动开火 · P 暂停</span>
+    </div>
+    <div id="stage"><canvas id="board" width="480" height="620"></canvas></div>
+  </div>
+</div>
+<script src="common/okde.js"></script>
+<script src="plane.js"></script>
+</body>
+</html>

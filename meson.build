@@ -72,7 +72,7 @@ install_subdir('ui', install_dir: get_option('datadir') / 'ok-de')
 okde_apps = [
   'ok-de-settings', 'ok-de-editor', 'ok-de-browser', 'ok-de-calculator',
   'ok-de-calendar', 'ok-de-video', 'ok-de-music', 'ok-de-mail', 'ok-de-paint',
-  'ok-de-burn', 'ok-de-screenrecord', 'ok-de-livecast', 'ok-de-wechat', 'ok-de-games-doudizhu', 'ok-de-games-shark', 'ok-de-games-house', 'ok-de-games-go', 'ok-de-games-xiangqi', 'ok-de-games-gomoku', 'ok-de-games-dj',
+  'ok-de-burn', 'ok-de-screenrecord', 'ok-de-livecast', 'ok-de-wechat', 'ok-de-games-doudizhu', 'ok-de-games-shark', 'ok-de-games-house', 'ok-de-games-go', 'ok-de-games-xiangqi', 'ok-de-games-gomoku', 'ok-de-games-dj', 'ok-de-games-plane',
 ]
 
 okde_common_ui = files(
@@ -122,6 +122,7 @@ okde_desktop_files = files(
   'data/applications/ok-de-games-xiangqi.desktop',
   'data/applications/ok-de-games-gomoku.desktop',
   'data/applications/ok-de-games-dj.desktop',
+  'data/applications/ok-de-games-plane.desktop',
   'data/applications/ok-de-screenshot.desktop',
   'data/applications/ok-de-burn.desktop',
   'data/applications/ok-de-screenrecord.desktop',

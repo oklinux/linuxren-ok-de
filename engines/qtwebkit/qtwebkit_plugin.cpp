@@ -240,6 +240,7 @@ QString surfaceTitle(const char *kind)
     if (strcmp(kind, "ok-de-games-xiangqi") == 0) return QStringLiteral("ok-de 象棋");
     if (strcmp(kind, "ok-de-games-gomoku") == 0) return QStringLiteral("ok-de 五子棋");
     if (strcmp(kind, "ok-de-games-dj") == 0) return QStringLiteral("ok-de 打碟机");
+    if (strcmp(kind, "ok-de-games-plane") == 0) return QStringLiteral("ok-de 打飞机");
     if (kind && *kind) return QString::fromUtf8(kind);
     return QStringLiteral("ok-de");
 }
