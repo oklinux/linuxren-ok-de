@@ -76,11 +76,21 @@
               <label class="radio"><input type="checkbox" id="rec-mouse" checked> 录制鼠标指针</label>
             </div>
             <div class="field" style="grid-column: 1 / span 2;">
+              <label for="rec-audio">音频</label>
+              <select class="app-select" id="rec-audio">
+                <option value="none">无音频</option>
+                <option value="system">系统声音</option>
+                <option value="mic">麦克风</option>
+                <option value="both">麦克风 + 系统声音</option>
+              </select>
+            </div>
+            <div class="field" style="grid-column: 1 / span 2;">
               <label for="rec-path">输出文件</label>
               <input class="app-input" id="rec-path" type="text" placeholder="留空自动保存到 ~/Videos/">
             </div>
           </div>
-          <div class="rec-hint">格式固定为 MP4（H.264），不录制音频。输出文件留空时自动保存为 <span id="default-dir-hint">~/Videos</span>/ok-de-record-日期时间.mp4；同名文件会自动追加序号。</div>
+          <div class="rec-hint" id="audio-hint">正在检查音频环境...</div>
+          <div class="rec-hint">格式固定为 MP4（H.264），选择音频来源后同时录制 AAC 音轨。输出文件留空时自动保存为 <span id="default-dir-hint">~/Videos</span>/ok-de-record-日期时间.mp4；同名文件会自动追加序号。</div>
           <div class="rec-actions">
             <button class="app-btn primary rec-btn-big" id="btn-start">开始录制</button>
             <button class="app-btn danger rec-btn-big" id="btn-stop" disabled>停止录制</button>

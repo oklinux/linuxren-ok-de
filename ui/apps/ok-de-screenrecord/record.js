@@ -8,6 +8,8 @@
   var pickRegionBtn = document.getElementById("btn-pick-region");
   var fpsEl = document.getElementById("rec-fps");
   var mouseEl = document.getElementById("rec-mouse");
+  var audioEl = document.getElementById("rec-audio");
+  var audioHintEl = document.getElementById("audio-hint");
   var pathEl = document.getElementById("rec-path");
   var startBtn = document.getElementById("btn-start");
   var stopBtn = document.getElementById("btn-stop");
@@ -64,7 +66,10 @@
     var label = stateLabels[state] || state || "就绪";
     stateTextEl.textContent = label;
     var defaultDetail = "";
-    if (state === "recording") defaultDetail = "正在捕获屏幕并编码为 H.264 / MP4。点击“停止录制”结束并保存。";
+    var audioOn = audioEl && audioEl.value && audioEl.value !== "none";
+    if (state === "recording") defaultDetail = audioOn
+      ? "正在捕获屏幕和音频并编码为 H.264 / AAC / MP4。点击“停止录制”结束并保存。"
+      : "正在捕获屏幕并编码为 H.264 / MP4。点击“停止录制”结束并保存。";
     else if (state === "stopping") defaultDetail = "正在让 ffmpeg 写完文件尾并保存视频，请稍候...";
     else if (state === "starting") defaultDetail = "正在准备录制进程...";
     else if (state === "done") defaultDetail = message || "视频已保存。";
@@ -84,6 +89,47 @@
 
   function envReady() {
     return !!(info && info.hasFfmpeg && info.screenOk);
+  }
+
+  function audioOptionAvailable(value) {
+    if (value === "none") return true;
+    if (!info) return false;
+    if (value === "system") return !!info.audioSystem;
+    if (value === "mic") return !!info.audioMic;
+    if (value === "both") return !!info.audioMic && !!info.audioSystem;
+    return false;
+  }
+
+  function updateAudioHint() {
+    if (!audioEl || !audioHintEl) return;
+    var value = audioEl.value || "none";
+    if (value === "system") {
+      audioHintEl.textContent = "音频：录制系统声音（" + (info && info.systemSource ? info.systemSource : "默认监视源") + "），AAC 128 kbps。";
+    } else if (value === "mic") {
+      audioHintEl.textContent = "音频：录制麦克风（" + (info && info.micSource ? info.micSource : "默认输入源") + "），AAC 128 kbps。";
+    } else if (value === "both") {
+      audioHintEl.textContent = "音频：录制麦克风 + 系统声音并混音，AAC 128 kbps。";
+    } else if (info && info.audioAvailable) {
+      audioHintEl.textContent = "当前不录音频；可选择系统声音或麦克风。";
+    } else {
+      audioHintEl.textContent = "当前环境未检测到音频采集源（需要 PulseAudio/PipeWire），仅录制画面。";
+    }
+  }
+
+  function setupAudioOptions() {
+    if (!audioEl) return;
+    var hasMic = !!(info && info.audioMic);
+    var hasSys = !!(info && info.audioSystem);
+    var opts = audioEl.options;
+    for (var i = 0; i < opts.length; i++) {
+      var v = opts[i].value;
+      opts[i].disabled = (v === "mic" || v === "both") && !hasMic ||
+        (v === "system" || v === "both") && !hasSys;
+    }
+    var def = (info && info.audioDefault) || "none";
+    if (!audioOptionAvailable(def)) def = "none";
+    audioEl.value = def;
+    updateAudioHint();
   }
 
   function updateModeUI() {
@@ -115,6 +161,7 @@
     stopBtn.textContent = stopping ? "正在保存..." : "停止录制";
     fpsEl.disabled = running || stopping || starting;
     mouseEl.disabled = running || stopping || starting;
+    audioEl.disabled = running || stopping || starting;
     pathEl.disabled = running || stopping || starting;
     var radios = document.querySelectorAll('input[name="rec-mode"]');
     for (var i = 0; i < radios.length; i++)
@@ -183,6 +230,8 @@
       if (mode === "region") region = { x: st.x, y: st.y, width: st.width, height: st.height };
       if (st.fps) fpsEl.value = String(st.fps);
       mouseEl.checked = !!st.drawMouse;
+      if (st.audio && audioOptionAvailable(st.audio)) audioEl.value = st.audio;
+      updateAudioHint();
       if (!timerHandle) startTimer();
       setElapsed(st.elapsed || 0);
       setState(st.state || (stopping ? "stopping" : "recording"), st.message);
@@ -223,6 +272,7 @@
       envWarningEl.style.display = warns.length ? "block" : "none";
       envWarningEl.textContent = warns.join(" ");
       if (info.videosDir) defaultDirHintEl.textContent = info.videosDir;
+      setupAudioOptions();
       updateModeUI();
       updateButtons();
       return OKDE.call("record.status", {}).then(applyStatus);
@@ -232,6 +282,7 @@
       ffmpegHintEl.className = "app-error";
       envWarningEl.style.display = "block";
       envWarningEl.textContent = "检查录制环境失败：" + OKDE.errorText(err);
+      updateAudioHint();
       updateModeUI();
       updateButtons();
     });
@@ -268,6 +319,7 @@
       mode: mode,
       fps: parseInt(fpsEl.value, 10) || 24,
       drawMouse: !!mouseEl.checked,
+      audio: audioEl.value || "none",
       path: (pathEl.value || "").trim()
     };
     if (mode === "region") {
@@ -364,6 +416,7 @@
     stopBtn.addEventListener("click", stopRecording);
     fpsEl.addEventListener("change", updateButtons);
     mouseEl.addEventListener("change", updateButtons);
+    audioEl.addEventListener("change", function () { updateAudioHint(); updateButtons(); });
     pathEl.addEventListener("input", updateButtons);
 
     var radios = document.querySelectorAll('input[name="rec-mode"]');

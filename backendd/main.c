@@ -2524,6 +2524,7 @@ struct record_job {
     unsigned long seq;
     char job_id[48];
     char mode[16];
+    char audio[16];
     char display[128];
     int x, y, w, h, fps, draw_mouse;
     char *output;
@@ -2765,13 +2766,171 @@ static gpointer record_monitor_thread(gpointer data)
     return NULL;
 }
 
+struct record_audio_probe {
+    int available;
+    int has_mic;
+    int has_sys;
+    char mic[256];
+    char sys[256];
+};
+
+static char *record_run_text(char *const argv[], int *status_out)
+{
+    int pfd[2];
+    if (pipe(pfd) != 0) return NULL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return NULL;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[1]);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            if (dn > 2) close(dn);
+        }
+        int en = open("/dev/null", O_WRONLY);
+        if (en >= 0) {
+            dup2(en, STDERR_FILENO);
+            if (en > 2) close(en);
+        }
+        char **envp = burn_child_env();
+        execve(argv[0], argv, envp ? envp : environ);
+        _exit(127);
+    }
+    close(pfd[1]);
+    const size_t cap = 256 * 1024;
+    char *out = g_malloc(cap);
+    size_t len = 0;
+    out[0] = '\0';
+    char buf[1024];
+    for (;;) {
+        ssize_t r = read(pfd[0], buf, sizeof(buf));
+        if (r > 0) {
+            if (len + (size_t)r + 1 < cap) {
+                memcpy(out + len, buf, (size_t)r);
+                len += (size_t)r;
+                out[len] = '\0';
+            }
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+    close(pfd[0]);
+    int status = 0;
+    pid_t w;
+    do { w = waitpid(pid, &status, 0); } while (w < 0 && errno == EINTR);
+    if (status_out) {
+        if (w == pid && WIFEXITED(status)) *status_out = WEXITSTATUS(status);
+        else *status_out = -1;
+    }
+    return out;
+}
+
+static void record_probe_audio(const char *ff, struct record_audio_probe *p)
+{
+    memset(p, 0, sizeof(*p));
+    if (!ff || !*ff) return;
+
+    char *ff_argv[] = { (char *)ff, (char *)"-hide_banner", (char *)"-devices", NULL };
+    int st = -1;
+    char *devout = record_run_text(ff_argv, &st);
+    int has_pulse_dev = devout && strstr(devout, "pulse") != NULL;
+    g_free(devout);
+    if (!has_pulse_dev) return;
+
+    char *pactl = burn_find_program("pactl");
+    if (!pactl) return;
+
+    char *info_argv[] = { pactl, (char *)"info", NULL };
+    char *info = record_run_text(info_argv, &st);
+    if (!info || st != 0) {
+        g_free(info);
+        g_free(pactl);
+        return;
+    }
+
+    char default_sink[256] = "";
+    char default_source[256] = "";
+    char *save = NULL;
+    for (char *line = strtok_r(info, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        if (strncmp(line, "Default Sink:", 13) == 0) {
+            g_strlcpy(default_sink, g_strstrip(line + 13), sizeof(default_sink));
+        } else if (strncmp(line, "Default Source:", 15) == 0) {
+            g_strlcpy(default_source, g_strstrip(line + 15), sizeof(default_source));
+        }
+    }
+    g_free(info);
+
+    char *src_argv[] = { pactl, (char *)"list", (char *)"short", (char *)"sources", NULL };
+    char *srcs = record_run_text(src_argv, &st);
+    g_free(pactl);
+    if (!srcs || st != 0) {
+        g_free(srcs);
+        return;
+    }
+
+    char first_mic[256] = "";
+    char first_mon[256] = "";
+    char sink_mon[300] = "";
+    if (default_sink[0]) {
+        snprintf(sink_mon, sizeof(sink_mon), "%s.monitor", default_sink);
+    }
+    save = NULL;
+    for (char *line = strtok_r(srcs, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        char idx[32] = "";
+        char name[256] = "";
+        if (sscanf(line, "%31s %255s", idx, name) != 2) continue;
+        size_t len = strlen(name);
+        int is_mon = len > 8 && strcmp(name + len - 8, ".monitor") == 0;
+        if (is_mon) {
+            if (!first_mon[0]) g_strlcpy(first_mon, name, sizeof(first_mon));
+            if (sink_mon[0] && strcmp(name, sink_mon) == 0) {
+                g_strlcpy(p->sys, name, sizeof(p->sys));
+            }
+        } else if (!first_mic[0]) {
+            g_strlcpy(first_mic, name, sizeof(first_mic));
+        }
+    }
+    g_free(srcs);
+
+    size_t dlen = strlen(default_source);
+    int default_src_is_mon = dlen > 8 && strcmp(default_source + dlen - 8, ".monitor") == 0;
+    if (default_source[0] && !default_src_is_mon) {
+        g_strlcpy(p->mic, default_source, sizeof(p->mic));
+    } else if (first_mic[0]) {
+        g_strlcpy(p->mic, first_mic, sizeof(p->mic));
+    }
+    if (!p->sys[0] && first_mon[0]) {
+        g_strlcpy(p->sys, first_mon, sizeof(p->sys));
+    }
+    p->has_mic = p->mic[0] != '\0';
+    p->has_sys = p->sys[0] != '\0';
+    p->available = p->has_mic || p->has_sys;
+}
+
 static json_object *record_info(void)
 {
     json_object *res = json_object_new_object();
     char *ff = burn_find_program("ffmpeg");
     json_object_object_add(res, "hasFfmpeg", json_object_new_boolean(ff != NULL));
     json_object_object_add(res, "ffmpegPath", json_object_new_string(ff ? ff : ""));
+    struct record_audio_probe ap;
+    memset(&ap, 0, sizeof(ap));
+    if (ff) record_probe_audio(ff, &ap);
     g_free(ff);
+    json_object_object_add(res, "audioAvailable", json_object_new_boolean(ap.available));
+    json_object_object_add(res, "audioMic", json_object_new_boolean(ap.has_mic));
+    json_object_object_add(res, "audioSystem", json_object_new_boolean(ap.has_sys));
+    json_object_object_add(res, "micSource", json_object_new_string(ap.mic));
+    json_object_object_add(res, "systemSource", json_object_new_string(ap.sys));
+    const char *audio_default = ap.has_sys ? "system" : (ap.has_mic ? "mic" : "none");
+    json_object_object_add(res, "audioDefault", json_object_new_string(audio_default));
     const char *disp = g_getenv("DISPLAY");
     json_object_object_add(res, "display", json_object_new_string(disp ? disp : ""));
     int sw = 0, sh = 0;
@@ -2797,6 +2956,7 @@ static json_object *record_status(void)
     json_object_object_add(res, "state", json_object_new_string(g_record.state));
     json_object_object_add(res, "message", json_object_new_string(g_record.last_message));
     json_object_object_add(res, "mode", json_object_new_string(g_record.mode));
+    json_object_object_add(res, "audio", json_object_new_string(g_record.audio));
     json_object_object_add(res, "x", json_object_new_int(g_record.x));
     json_object_object_add(res, "y", json_object_new_int(g_record.y));
     json_object_object_add(res, "width", json_object_new_int(g_record.w));
@@ -2868,13 +3028,43 @@ static json_object *record_start(json_object *params, char **err_code, char **er
         g_free(output);
         return NULL;
     }
+    const char *audio = param_str(params, "audio");
+    if (!audio || !*audio) audio = "none";
+    if (strcmp(audio, "mic+system") == 0) audio = "both";
+    int want_mic = 0, want_sys = 0;
+    if (strcmp(audio, "none") == 0) {
+        want_mic = want_sys = 0;
+    } else if (strcmp(audio, "mic") == 0) {
+        want_mic = 1;
+    } else if (strcmp(audio, "system") == 0) {
+        want_sys = 1;
+    } else if (strcmp(audio, "both") == 0) {
+        want_mic = want_sys = 1;
+    } else {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "audio 只能是 none、mic、system 或 both");
+        g_free(output); g_free(ff);
+        return NULL;
+    }
+    struct record_audio_probe ap;
+    memset(&ap, 0, sizeof(ap));
+    if (want_mic || want_sys) {
+        record_probe_audio(ff, &ap);
+        if ((want_mic && !ap.has_mic) || (want_sys && !ap.has_sys)) {
+            if (want_sys && !ap.has_sys)
+                set_error(err_code, err_msg, "NO_AUDIO", "未检测到系统声音采集源（需要 PulseAudio/PipeWire）");
+            else
+                set_error(err_code, err_msg, "NO_AUDIO", "未检测到麦克风采集源（需要 PulseAudio/PipeWire）");
+            g_free(output); g_free(ff);
+            return NULL;
+        }
+    }
     const char *disp = g_getenv("DISPLAY");
     if (!disp || !*disp) disp = ":0";
     char input[256], fpsarg[16], sizearg[32];
     record_grab_input(disp, x, y, input, sizeof(input));
     snprintf(fpsarg, sizeof(fpsarg), "%d", fps);
     snprintf(sizearg, sizeof(sizearg), "%dx%d", w, h);
-    char *argv[32];
+    char *argv[64];
     int ac = 0;
     argv[ac++] = ff;
     argv[ac++] = (char *)"-hide_banner";
@@ -2882,6 +3072,8 @@ static json_object *record_start(json_object *params, char **err_code, char **er
     argv[ac++] = (char *)"info";
     argv[ac++] = (char *)"-nostdin";
     argv[ac++] = (char *)"-y";
+    argv[ac++] = (char *)"-thread_queue_size";
+    argv[ac++] = (char *)"512";
     argv[ac++] = (char *)"-f";
     argv[ac++] = (char *)"x11grab";
     argv[ac++] = (char *)"-draw_mouse";
@@ -2892,9 +3084,45 @@ static json_object *record_start(json_object *params, char **err_code, char **er
     argv[ac++] = sizearg;
     argv[ac++] = (char *)"-i";
     argv[ac++] = input;
+    if (want_mic) {
+        argv[ac++] = (char *)"-thread_queue_size";
+        argv[ac++] = (char *)"512";
+        argv[ac++] = (char *)"-f";
+        argv[ac++] = (char *)"pulse";
+        argv[ac++] = (char *)"-i";
+        argv[ac++] = ap.mic;
+    }
+    if (want_sys) {
+        argv[ac++] = (char *)"-thread_queue_size";
+        argv[ac++] = (char *)"512";
+        argv[ac++] = (char *)"-f";
+        argv[ac++] = (char *)"pulse";
+        argv[ac++] = (char *)"-i";
+        argv[ac++] = ap.sys;
+    }
     argv[ac++] = (char *)"-vf";
     argv[ac++] = (char *)"pad=ceil(iw/2)*2:ceil(ih/2)*2";
-    argv[ac++] = (char *)"-an";
+    if (want_mic || want_sys) {
+        if (want_mic && want_sys) {
+            argv[ac++] = (char *)"-filter_complex";
+            argv[ac++] = (char *)"[1:a][2:a]amix=inputs=2:duration=longest:dropout_transition=0[aout]";
+            argv[ac++] = (char *)"-map";
+            argv[ac++] = (char *)"0:v:0";
+            argv[ac++] = (char *)"-map";
+            argv[ac++] = (char *)"[aout]";
+        } else {
+            argv[ac++] = (char *)"-map";
+            argv[ac++] = (char *)"0:v:0";
+            argv[ac++] = (char *)"-map";
+            argv[ac++] = (char *)"1:a:0";
+        }
+        argv[ac++] = (char *)"-c:a";
+        argv[ac++] = (char *)"aac";
+        argv[ac++] = (char *)"-b:a";
+        argv[ac++] = (char *)"128k";
+    } else {
+        argv[ac++] = (char *)"-an";
+    }
     argv[ac++] = (char *)"-c:v";
     argv[ac++] = (char *)"libx264";
     argv[ac++] = (char *)"-preset";
@@ -2921,6 +3149,7 @@ static json_object *record_start(json_object *params, char **err_code, char **er
     snprintf(g_record.job_id, sizeof(g_record.job_id), "record-%lu-%ld", g_record.seq, (long)time(NULL));
     g_strlcpy(jobid, g_record.job_id, sizeof(jobid));
     g_strlcpy(g_record.mode, mode, sizeof(g_record.mode));
+    g_strlcpy(g_record.audio, audio, sizeof(g_record.audio));
     g_strlcpy(g_record.display, disp, sizeof(g_record.display));
     g_record.x = x; g_record.y = y; g_record.w = w; g_record.h = h;
     g_record.fps = fps;
@@ -2961,6 +3190,8 @@ static json_object *record_start(json_object *params, char **err_code, char **er
             dup2(dn, STDIN_FILENO);
             if (dn > 2) close(dn);
         }
+        for (int cfd = 3; cfd < 1024; cfd++) close(cfd);
+        signal(SIGPIPE, SIG_DFL);
         char **envp = burn_child_env();
         execve(ff, argv, envp ? envp : environ);
         _exit(127);
@@ -2981,6 +3212,7 @@ static json_object *record_start(json_object *params, char **err_code, char **er
     json_object_object_add(res, "jobId", json_object_new_string(jobid));
     json_object_object_add(res, "outputPath", json_object_new_string(output));
     json_object_object_add(res, "mode", json_object_new_string(mode));
+    json_object_object_add(res, "audio", json_object_new_string(audio));
     json_object_object_add(res, "x", json_object_new_int(x));
     json_object_object_add(res, "y", json_object_new_int(y));
     json_object_object_add(res, "width", json_object_new_int(w));
