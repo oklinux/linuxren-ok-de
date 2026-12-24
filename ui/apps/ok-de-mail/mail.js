@@ -119,8 +119,25 @@
     });
   }
 
+  function protocolOf(acct) {
+    return acct && acct.recvProtocol === "pop3" ? "pop3" : "imap";
+  }
+
+  function updateRecvLabels() {
+    var protoEl = $("acc-protocol");
+    var pop = protocolOf({ recvProtocol: protoEl ? protoEl.value : "imap" }) === "pop3";
+    if ($("acc-recv-label")) $("acc-recv-label").textContent = pop ? "POP3" : "IMAP";
+    if ($("acc-imaphost")) $("acc-imaphost").placeholder = pop ? "pop3.example.com" : "imap.example.com";
+  }
+
+  function defaultRecvPort(proto, sec) {
+    if (proto === "pop3") return sec === "tls" ? 995 : 110;
+    return sec === "tls" ? 993 : 143;
+  }
+
   function fillAccountForm(acct) {
     function v(id, val) { var el = $(id); if (el) el.value = val == null ? "" : val; }
+    var proto = protocolOf(acct);
     v("acc-name", acct ? acct.name : "");
     v("acc-email", acct ? acct.email : "");
     v("acc-username", acct ? acct.username : "");
@@ -129,9 +146,11 @@
       pw.value = "";
       pw.placeholder = acct && acct.hasPassword ? "留空保持不变" : "密码或授权码";
     }
-    v("acc-imaphost", acct ? acct.imapHost : "");
-    v("acc-imapport", acct ? acct.imapPort : 993);
-    v("acc-imapsecurity", acct ? acct.imapSecurity : "tls");
+    v("acc-protocol", proto);
+    updateRecvLabels();
+    v("acc-imaphost", acct ? (proto === "pop3" ? acct.pop3Host : acct.imapHost) : "");
+    v("acc-imapsecurity", acct ? ((proto === "pop3" ? acct.pop3Security : acct.imapSecurity) || "tls") : "tls");
+    v("acc-imapport", acct ? (proto === "pop3" ? acct.pop3Port : acct.imapPort) : defaultRecvPort(proto, $("acc-imapsecurity").value || "tls"));
     v("acc-smtphost", acct ? acct.smtpHost : "");
     v("acc-smtpport", acct ? acct.smtpPort : 465);
     v("acc-smtpsecurity", acct ? acct.smtpSecurity : "tls");
@@ -159,12 +178,13 @@
     h += '<div class="mail-form-row"><label>用户名</label><input id="acc-username" class="app-input" placeholder="通常为完整邮箱地址"></div>';
     h += '<div class="mail-form-row"><label>密码</label><input id="acc-password" type="password" class="app-input" autocomplete="off"></div>';
     h += '<div class="app-divider"></div>';
-    h += '<div class="mail-form-row"><label>IMAP</label><input id="acc-imaphost" class="app-input" placeholder="imap.example.com"><input id="acc-imapport" class="app-input" type="number" style="flex:0 0 76px;" title="IMAP 端口"></div>';
+    h += '<div class="mail-form-row"><label>收信协议</label><select id="acc-protocol" class="app-select"><option value="imap">IMAP4rev1</option><option value="pop3">POP3</option></select></div>';
+    h += '<div class="mail-form-row"><label id="acc-recv-label">IMAP</label><input id="acc-imaphost" class="app-input" placeholder="imap.example.com"><input id="acc-imapport" class="app-input" type="number" style="flex:0 0 76px;" title="收信端口"></div>';
     h += '<div class="mail-form-row"><label>安全</label>' + secSelect("acc-imapsecurity", "tls") + "</div>";
     h += '<div class="mail-form-row"><label>SMTP</label><input id="acc-smtphost" class="app-input" placeholder="smtp.example.com"><input id="acc-smtpport" class="app-input" type="number" style="flex:0 0 76px;" title="SMTP 端口"></div>';
     h += '<div class="mail-form-row"><label>安全</label>' + secSelect("acc-smtpsecurity", "tls") + "</div>";
     h += '<div class="mail-form-row"><label></label><label class="inline-check"><input type="checkbox" id="acc-verifytls" checked> 校验服务器 TLS 证书（自签证书测试时才关闭）</label></div>';
-    h += '<div class="app-hint" style="margin-top:6px;">账号与密码保存在本地 ~/.config/ok-de/mail/accounts.json（权限 0600）。若服务器要求应用专用密码，请填写授权码而非主密码。</div>';
+    h += '<div class="app-hint" style="margin-top:6px;">账号与密码保存在本地 ~/.config/ok-de/mail/accounts.json（权限 0600）。POP3 仅支持 INBOX 收件，邮件按需下载到本地缓存，已读标记保存在本地；发信仍使用 SMTP。</div>';
 
     var foot = '<button class="app-btn primary" id="btn-acc-save">保存账号</button>' +
       '<button class="app-btn danger" id="btn-acc-delete">删除</button>' +
@@ -186,10 +206,12 @@
     fillAccountForm(m.selected ? accountById(m.selected) : null);
     if (selectedId && !accountById(selectedId)) fillAccountForm(null);
 
+    $("acc-protocol").addEventListener("change", function () {
+      updateRecvLabels();
+      $("acc-imapport").value = defaultRecvPort(this.value, $("acc-imapsecurity").value || "tls");
+    });
     $("acc-imapsecurity").addEventListener("change", function () {
-      var p = $("acc-imapport");
-      if (this.value === "tls") p.value = 993;
-      else if (this.value === "starttls") p.value = 143;
+      $("acc-imapport").value = defaultRecvPort($("acc-protocol").value, this.value);
     });
     $("acc-smtpsecurity").addEventListener("change", function () {
       var p = $("acc-smtpport");
@@ -230,15 +252,23 @@
 
   function saveAccountFromForm() {
     var id = $("acc-pick").value;
+    var proto = $("acc-protocol").value === "pop3" ? "pop3" : "imap";
+    var recvHost = $("acc-imaphost").value.trim();
+    var recvSec = $("acc-imapsecurity").value;
+    var recvPort = parseInt($("acc-imapport").value, 10) || defaultRecvPort(proto, recvSec);
     var acct = {
       id: id,
       name: $("acc-name").value,
       email: $("acc-email").value,
       username: $("acc-username").value,
       password: $("acc-password").value,
-      imapHost: $("acc-imaphost").value,
-      imapPort: parseInt($("acc-imapport").value, 10) || 993,
-      imapSecurity: $("acc-imapsecurity").value,
+      recvProtocol: proto,
+      imapHost: proto === "imap" ? recvHost : "",
+      imapPort: proto === "imap" ? recvPort : 993,
+      imapSecurity: proto === "imap" ? recvSec : "tls",
+      pop3Host: proto === "pop3" ? recvHost : "",
+      pop3Port: proto === "pop3" ? recvPort : 995,
+      pop3Security: proto === "pop3" ? recvSec : "tls",
       smtpHost: $("acc-smtphost").value,
       smtpPort: parseInt($("acc-smtpport").value, 10) || 465,
       smtpSecurity: $("acc-smtpsecurity").value,
@@ -246,7 +276,7 @@
     };
     if (!acct.email || acct.email.indexOf("@") < 0) { toast("请输入有效的邮箱地址", true); return; }
     if (!acct.username) { toast("请填写登录用户名", true); return; }
-    if (!acct.imapHost || !acct.smtpHost) { toast("请填写 IMAP 和 SMTP 服务器", true); return; }
+    if (!recvHost || !acct.smtpHost) { toast("请填写收信服务器和 SMTP 服务器", true); return; }
     var existing = id ? accountById(id) : null;
     if (!acct.password && !(existing && existing.hasPassword)) { toast("请填写邮箱密码或授权码", true); return; }
     var btn = $("btn-acc-save");
@@ -509,7 +539,8 @@
     } else {
       body.innerHTML = '<div class="app-empty">（无正文内容）</div>';
     }
-    $("reader-status").textContent = msg.cached ? "本地缓存" : "IMAP";
+    var activeAcct = accountById(state.accountId);
+    $("reader-status").textContent = msg.cached ? "本地缓存" : (protocolOf(activeAcct) === "pop3" ? "POP3" : "IMAP");
     $("btn-reply").disabled = false;
     $("btn-flag").disabled = false;
     $("btn-delete").disabled = false;

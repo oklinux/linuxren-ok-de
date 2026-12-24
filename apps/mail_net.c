@@ -1,5 +1,5 @@
 /*
- * ok-de-mail native layer: IMAP4rev1 / SMTP client with OpenSSL,
+ * ok-de-mail native layer: IMAP4rev1 / POP3 / SMTP client with OpenSSL,
  * Maildir-style local cache (.eml + JSON index), MIME parsing and RPC.
  * Only this executable links OpenSSL; other ok-de apps stay dependency-free.
  */
@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1443,6 +1444,407 @@ static json_object *headers_to_json(const char *raw, size_t len)
 }
 
 /* ------------------------------------------------------------------ */
+/* POP3                                                               */
+/* ------------------------------------------------------------------ */
+
+struct pop3 {
+    struct netconn nc;
+    char err[320];
+    int top_ok; /* 0: unknown/ok, -1: server rejected TOP */
+};
+
+struct pop3_entry {
+    long num;
+    long size;
+    char *uidl;
+    long uid;
+};
+
+static void pop3_entries_free(struct pop3_entry *e, int n)
+{
+    if (!e) return;
+    for (int i = 0; i < n; i++) free(e[i].uidl);
+    free(e);
+}
+
+static long pop3_hash_uidl(const char *s)
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        h ^= *p;
+        h *= 1099511628211ULL;
+    }
+    h &= 0x7FFFFFFFULL; /* fit RPC 32-bit uid field */
+    return (long)(h ? h : 1);
+}
+
+static int pop3_response(struct pop3 *po, struct buf *line_out)
+{
+    struct buf line = {0};
+    if (net_readline(&po->nc, &line) != 0) {
+        snprintf(po->err, sizeof(po->err), "POP3 连接中断");
+        buf_free(&line);
+        return -1;
+    }
+    if (line.len < 3 || strncasecmp(line.p ? line.p : "", "+OK", 3) != 0) {
+        char *s = g_strdup(line.p ? line.p : "");
+        char *nl = strpbrk(s, "\r\n");
+        if (nl) *nl = '\0';
+        snprintf(po->err, sizeof(po->err), "POP3: %s", s[0] ? s : "服务器返回错误");
+        free(s);
+        buf_free(&line);
+        return -1;
+    }
+    if (line_out) *line_out = line;
+    else buf_free(&line);
+    return 0;
+}
+
+static int pop3_cmd_get(struct pop3 *po, const char *cmd, struct buf *resp)
+{
+    struct buf req = {0};
+    buf_adds(&req, cmd);
+    buf_adds(&req, "\r\n");
+    int w = net_write_all(&po->nc, req.p ? req.p : "", req.len);
+    buf_free(&req);
+    if (w != 0) {
+        snprintf(po->err, sizeof(po->err), "写入 POP3 命令失败");
+        return -1;
+    }
+    return pop3_response(po, resp);
+}
+
+static int pop3_cmd_fmt(struct pop3 *po, const char *fmt, ...)
+{
+    struct buf b = {0};
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        buf_reserve(&b, (size_t)n);
+        vsnprintf(b.p, b.cap, fmt, ap2);
+        b.len = (size_t)n;
+    }
+    va_end(ap2);
+    int rc = pop3_cmd_get(po, b.p ? b.p : "", NULL);
+    buf_free(&b);
+    return rc;
+}
+
+static int pop3_read_multiline(struct pop3 *po, struct buf *out, size_t max_bytes)
+{
+    if (out) out->len = 0;
+    for (;;) {
+        struct buf line = {0};
+        if (net_readline(&po->nc, &line) != 0) {
+            snprintf(po->err, sizeof(po->err), "POP3 连接中断");
+            buf_free(&line);
+            return -1;
+        }
+        if (line.len >= 2 && line.p[0] == '.' &&
+            (line.p[1] == '\r' || line.p[1] == '\n')) {
+            buf_free(&line);
+            break;
+        }
+        const char *d = line.p ? line.p : "";
+        size_t n = line.len;
+        if (n > 0 && d[0] == '.') { d++; n--; } /* dot-unstuffing */
+        if (out) {
+            if (out->len + n > max_bytes) {
+                snprintf(po->err, sizeof(po->err), "POP3 响应过大");
+                buf_free(&line);
+                return -1;
+            }
+            buf_add(out, d, n);
+        }
+        buf_free(&line);
+    }
+    return 0;
+}
+
+static int pop3_cmd_multi(struct pop3 *po, const char *cmd, struct buf *out)
+{
+    struct buf req = {0};
+    buf_adds(&req, cmd);
+    buf_adds(&req, "\r\n");
+    int w = net_write_all(&po->nc, req.p ? req.p : "", req.len);
+    buf_free(&req);
+    if (w != 0) {
+        snprintf(po->err, sizeof(po->err), "写入 POP3 命令失败");
+        return -1;
+    }
+    if (pop3_response(po, NULL) != 0) return -1;
+    return pop3_read_multiline(po, out, 64 * 1024 * 1024);
+}
+
+static int pop3_login(struct pop3 *po, json_object *acct)
+{
+    memset(po, 0, sizeof(*po));
+    po->nc.fd = -1;
+    const char *host = jstr(acct, "pop3Host", "");
+    int port = jint(acct, "pop3Port", 995);
+    const char *sec = jstr(acct, "pop3Security", "tls");
+    int verify = jbool(acct, "verifyTls", TRUE);
+    if (!host || !*host) {
+        snprintf(po->err, sizeof(po->err), "未配置 POP3 服务器");
+        return -1;
+    }
+    if (net_connect(&po->nc, host, port, sec, verify, po->err, sizeof(po->err)) != 0)
+        return -1;
+    if (pop3_response(po, NULL) != 0) {
+        net_close(&po->nc);
+        return -1;
+    }
+    if (sec && strcmp(sec, "starttls") == 0) {
+        if (pop3_cmd_fmt(po, "STLS") != 0) {
+            net_close(&po->nc);
+            return -1;
+        }
+        if (tls_wrap(&po->nc, host, verify, po->err, sizeof(po->err)) != 0) {
+            net_close(&po->nc);
+            return -1;
+        }
+    }
+    const char *user = jstr(acct, "username", "");
+    const char *pass = jstr(acct, "password", "");
+    if (strchr(user, '\r') || strchr(user, '\n')) {
+        snprintf(po->err, sizeof(po->err), "POP3 用户名包含非法字符");
+        net_close(&po->nc);
+        return -1;
+    }
+    if (strchr(pass, '\r') || strchr(pass, '\n')) {
+        snprintf(po->err, sizeof(po->err), "POP3 密码包含非法字符");
+        net_close(&po->nc);
+        return -1;
+    }
+    if (*user) {
+        if (pop3_cmd_fmt(po, "USER %s", user) != 0 ||
+            pop3_cmd_fmt(po, "PASS %s", pass) != 0) {
+            net_close(&po->nc);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int pop3_quit(struct pop3 *po)
+{
+    int rc = -1;
+    if (po->nc.fd >= 0) {
+        struct buf req = {0};
+        buf_adds(&req, "QUIT\r\n");
+        if (net_write_all(&po->nc, req.p ? req.p : "", req.len) == 0)
+            rc = pop3_response(po, NULL);
+        buf_free(&req);
+    }
+    net_close(&po->nc);
+    return rc;
+}
+
+static void pop3_close_quiet(struct pop3 *po)
+{
+    if (po->nc.fd >= 0) {
+        struct buf req = {0};
+        buf_adds(&req, "QUIT\r\n");
+        net_write_all(&po->nc, req.p ? req.p : "", req.len);
+        buf_free(&req);
+    }
+    net_close(&po->nc);
+}
+
+static void pop3_parse_pairs(const char *data, size_t len, struct pop3_entry *es, int n, int sizes)
+{
+    size_t pos = 0;
+    while (pos < len) {
+        const char *nl = memchr(data + pos, '\n', len - pos);
+        size_t end = nl ? (size_t)(nl - data) : len;
+        const char *line = data + pos;
+        size_t llen = end - pos;
+        pos = nl ? end + 1 : len;
+        size_t i = 0;
+        while (i < llen && (line[i] == ' ' || line[i] == '\t')) i++;
+        if (i >= llen) continue;
+        char *ep = NULL;
+        long num = strtol(line + i, &ep, 10);
+        if (ep == line + i) continue;
+        while ((size_t)(ep - line) < llen && (*ep == ' ' || *ep == '\t')) ep++;
+        if ((size_t)(ep - line) >= llen) continue;
+        size_t ts = (size_t)(ep - line), te = llen;
+        while (te > ts && (line[te - 1] == '\r' || line[te - 1] == ' ' || line[te - 1] == '\t')) te--;
+        if (te <= ts) continue;
+        for (int k = 0; k < n; k++) {
+            if (es[k].num != num) continue;
+            if (sizes) {
+                es[k].size = strtol(line + ts, NULL, 10);
+            } else {
+                free(es[k].uidl);
+                es[k].uidl = g_strndup(line + ts, te - ts);
+                es[k].uid = pop3_hash_uidl(es[k].uidl);
+            }
+            break;
+        }
+    }
+}
+
+static int pop3_fetch_entries(struct pop3 *po, struct pop3_entry **out, int *out_n)
+{
+    *out = NULL;
+    *out_n = 0;
+    struct buf stat = {0};
+    if (pop3_cmd_get(po, "STAT", &stat) != 0) {
+        buf_free(&stat);
+        return -1;
+    }
+    const char *p = stat.p ? stat.p + 3 : "";
+    long cnt = 0, total = 0;
+    if (sscanf(p, "%ld %ld", &cnt, &total) < 1 || cnt < 0 || cnt > 500000) {
+        snprintf(po->err, sizeof(po->err), "POP3 STAT 响应格式错误");
+        buf_free(&stat);
+        return -1;
+    }
+    buf_free(&stat);
+    struct pop3_entry *es = calloc(cnt > 0 ? (size_t)cnt : 1, sizeof(*es));
+    if (!es) {
+        snprintf(po->err, sizeof(po->err), "内存不足");
+        return -1;
+    }
+    for (long i = 0; i < cnt; i++) {
+        es[i].num = i + 1;
+        es[i].uid = i + 1;
+        es[i].size = 0;
+    }
+    if (cnt > 0) {
+        struct buf u = {0};
+        if (pop3_cmd_multi(po, "UIDL", &u) == 0) {
+            pop3_parse_pairs(u.p ? u.p : "", u.len, es, (int)cnt, 0);
+        }
+        buf_free(&u);
+        po->err[0] = '\0';
+        struct buf l = {0};
+        if (pop3_cmd_multi(po, "LIST", &l) == 0) {
+            pop3_parse_pairs(l.p ? l.p : "", l.len, es, (int)cnt, 1);
+        }
+        buf_free(&l);
+        po->err[0] = '\0';
+    }
+    *out = es;
+    *out_n = (int)cnt;
+    return 0;
+}
+
+static int pop3_resolve_num(struct pop3 *po, long uid, long *num_out, int *has_uidl_out)
+{
+    struct pop3_entry *es = NULL;
+    int n = 0;
+    if (pop3_fetch_entries(po, &es, &n) != 0) return -1;
+    int has_uidl = 0;
+    for (int i = 0; i < n; i++) if (es[i].uidl) { has_uidl = 1; break; }
+    if (has_uidl_out) *has_uidl_out = has_uidl;
+    int found = 0;
+    for (int i = 0; i < n; i++) {
+        if (es[i].uid == uid) {
+            *num_out = es[i].num;
+            found = 1;
+            break;
+        }
+    }
+    if (!found && !has_uidl && uid >= 1 && uid <= n) {
+        *num_out = uid;
+        found = 1;
+    }
+    pop3_entries_free(es, n);
+    if (!found) snprintf(po->err, sizeof(po->err), "邮件不存在或已被删除");
+    return found ? 0 : -1;
+}
+
+static int maildir_seen_get(const char *acct_id, const char *folder, long uid)
+{
+    char *dir = maildir_folder_dir(acct_id, folder);
+    char *path = g_build_filename(dir, "flags.json", NULL);
+    g_free(dir);
+    char *text = NULL;
+    int val = 0;
+    if (g_file_get_contents(path, &text, NULL, NULL)) {
+        json_object *o = json_tokener_parse(text);
+        g_free(text);
+        if (o) {
+            char k[32];
+            snprintf(k, sizeof(k), "%ld", uid);
+            json_object *v = NULL;
+            if (json_object_object_get_ex(o, k, &v) && v)
+                val = json_object_get_boolean(v) ? 1 : 0;
+            json_object_put(o);
+        }
+    }
+    g_free(path);
+    return val;
+}
+
+static void maildir_seen_set(const char *acct_id, const char *folder, long uid, int seen)
+{
+    char *dir = maildir_folder_dir(acct_id, folder);
+    if (g_mkdir_with_parents(dir, 0700) != 0) { g_free(dir); return; }
+    char *path = g_build_filename(dir, "flags.json", NULL);
+    g_free(dir);
+    json_object *o = NULL;
+    char *text = NULL;
+    if (g_file_get_contents(path, &text, NULL, NULL)) {
+        o = json_tokener_parse(text);
+        g_free(text);
+    }
+    if (!o || !json_object_is_type(o, json_type_object)) {
+        if (o) json_object_put(o);
+        o = json_object_new_object();
+    }
+    char k[32];
+    snprintf(k, sizeof(k), "%ld", uid);
+    json_object_object_add(o, k, json_object_new_boolean(seen ? TRUE : FALSE));
+    const char *txt = json_object_to_json_string_ext(o, JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_SPACED);
+    if (g_file_set_contents(path, txt, -1, NULL)) g_chmod(path, 0600);
+    json_object_put(o);
+    g_free(path);
+}
+
+static json_object *pop3_header_json(struct pop3 *po, const char *acct_id, struct pop3_entry *e,
+                                     char *err, size_t errlen)
+{
+    size_t rawlen = 0;
+    char *raw = maildir_load(acct_id, "INBOX", e->uid, &rawlen);
+    if (raw) {
+        json_object *o = headers_to_json(raw, rawlen);
+        free(raw);
+        return o;
+    }
+    if (po->top_ok != -1) {
+        char cmd[64];
+        snprintf(cmd, sizeof(cmd), "TOP %ld 0", e->num);
+        struct buf hdr = {0};
+        if (pop3_cmd_multi(po, cmd, &hdr) == 0) {
+            json_object *o = headers_to_json(hdr.p ? hdr.p : "", hdr.len);
+            buf_free(&hdr);
+            return o;
+        }
+        buf_free(&hdr);
+        po->top_ok = -1; /* fall back to RETR */
+        po->err[0] = '\0';
+    }
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "RETR %ld", e->num);
+    struct buf full = {0};
+    if (pop3_cmd_multi(po, cmd, &full) != 0) {
+        snprintf(err, errlen, "%s", po->err);
+        buf_free(&full);
+        return NULL;
+    }
+    maildir_store(acct_id, "INBOX", e->uid, full.p ? full.p : "", full.len);
+    json_object *o = headers_to_json(full.p ? full.p : "", full.len);
+    buf_free(&full);
+    return o;
+}
+
+/* ------------------------------------------------------------------ */
 /* SMTP                                                               */
 /* ------------------------------------------------------------------ */
 
@@ -1786,14 +2188,23 @@ static char *smtp_send_message(json_object *acct, json_object *params, char *err
 /* RPC handlers                                                       */
 /* ------------------------------------------------------------------ */
 
+static const char *account_protocol(json_object *a)
+{
+    const char *p = jstr(a, "recvProtocol", "");
+    return (p && strcasecmp(p, "pop3") == 0) ? "pop3" : "imap";
+}
+
 static json_object *account_public_json(json_object *a)
 {
     json_object *o = json_object_new_object();
     const char *keys[] = {"id", "name", "email", "username", "imapHost",
-                          "smtpHost", "imapSecurity", "smtpSecurity"};
+                          "smtpHost", "imapSecurity", "smtpSecurity",
+                          "pop3Host", "pop3Security"};
     for (size_t i = 0; i < G_N_ELEMENTS(keys); i++)
         json_object_object_add(o, keys[i], json_object_new_string(jstr(a, keys[i], "")));
+    json_object_object_add(o, "recvProtocol", json_object_new_string(account_protocol(a)));
     json_object_object_add(o, "imapPort", json_object_new_int(jint(a, "imapPort", 993)));
+    json_object_object_add(o, "pop3Port", json_object_new_int(jint(a, "pop3Port", 995)));
     json_object_object_add(o, "smtpPort", json_object_new_int(jint(a, "smtpPort", 465)));
     json_object_object_add(o, "verifyTls", json_object_new_boolean(jbool(a, "verifyTls", TRUE)));
     json_object_object_add(o, "hasPassword", json_object_new_boolean(jstr(a, "password", "")[0] != '\0'));
@@ -1819,9 +2230,19 @@ static char *handle_accounts(json_object *params, const char *method)
         const char *email = jstr(in, "email", "");
         const char *username = jstr(in, "username", "");
         const char *imapHost = jstr(in, "imapHost", "");
+        const char *pop3Host = jstr(in, "pop3Host", "");
         const char *smtpHost = jstr(in, "smtpHost", "");
+        const char *proto_in = jstr(in, "recvProtocol", "imap");
+        const char *proto = "imap";
+        if (strcasecmp(proto_in, "pop3") == 0) proto = "pop3";
+        else if (strcasecmp(proto_in, "imap") != 0)
+            return rpc_err("INVALID_PARAMS", "收信协议只能是 imap 或 pop3");
         if (!*email || !strchr(email, '@')) return rpc_err("INVALID_PARAMS", "请输入有效的邮箱地址");
-        if (!*imapHost || !*smtpHost) return rpc_err("INVALID_PARAMS", "请填写 IMAP 和 SMTP 服务器");
+        if (strcmp(proto, "pop3") == 0) {
+            if (!*pop3Host || !*smtpHost) return rpc_err("INVALID_PARAMS", "请填写 POP3 和 SMTP 服务器");
+        } else {
+            if (!*imapHost || !*smtpHost) return rpc_err("INVALID_PARAMS", "请填写 IMAP 和 SMTP 服务器");
+        }
         if (!*username) return rpc_err("INVALID_PARAMS", "请填写登录用户名");
         json_object *arr = load_accounts_array();
         size_t n = json_object_array_length(arr);
@@ -1852,17 +2273,25 @@ static char *handle_accounts(json_object *params, const char *method)
         json_object_object_add(acct, "email", json_object_new_string(email));
         json_object_object_add(acct, "username", json_object_new_string(username));
         json_object_object_add(acct, "password", json_object_new_string(final_pass));
+        json_object_object_add(acct, "recvProtocol", json_object_new_string(proto));
         json_object_object_add(acct, "imapHost", json_object_new_string(imapHost));
+        json_object_object_add(acct, "pop3Host", json_object_new_string(pop3Host));
         json_object_object_add(acct, "smtpHost", json_object_new_string(smtpHost));
         int ip = jint(in, "imapPort", 993);
+        int pp = jint(in, "pop3Port", 995);
         int sp = jint(in, "smtpPort", 465);
-        if (ip < 1 || ip > 65535 || sp < 1 || sp > 65535)
+        if (ip < 1 || ip > 65535 || pp < 1 || pp > 65535 || sp < 1 || sp > 65535) {
+            json_object_put(acct);
             return rpc_err("INVALID_PARAMS", "端口必须在 1–65535 之间");
+        }
         json_object_object_add(acct, "imapPort", json_object_new_int(ip));
+        json_object_object_add(acct, "pop3Port", json_object_new_int(pp));
         json_object_object_add(acct, "smtpPort", json_object_new_int(sp));
         const char *isec = jstr(in, "imapSecurity", "tls");
+        const char *psec = jstr(in, "pop3Security", "tls");
         const char *ssec = jstr(in, "smtpSecurity", "tls");
         json_object_object_add(acct, "imapSecurity", json_object_new_string(isec));
+        json_object_object_add(acct, "pop3Security", json_object_new_string(psec));
         json_object_object_add(acct, "smtpSecurity", json_object_new_string(ssec));
         json_object_object_add(acct, "verifyTls", json_object_new_boolean(jbool(in, "verifyTls", TRUE)));
         if (existing) {
@@ -1911,6 +2340,16 @@ static char *handle_folders(json_object *params)
     const char *id = jstr(params, "accountId", "");
     json_object *acct = find_account(id);
     if (!acct) return rpc_err("ACCOUNT_NOT_FOUND", "账号不存在");
+    if (strcmp(account_protocol(acct), "pop3") == 0) {
+        json_object *arr = json_object_new_array();
+        json_object *o = json_object_new_object();
+        json_object_object_add(o, "name", json_object_new_string("INBOX"));
+        json_object_object_add(o, "flags", json_object_new_string(""));
+        json_object_object_add(o, "selectable", json_object_new_boolean(TRUE));
+        json_object_array_add(arr, o);
+        json_object_put(acct);
+        return rpc_ok(arr);
+    }
     struct imap im;
     if (imap_login(&im, acct) != 0) {
         char e[400]; snprintf(e, sizeof(e), "%s", im.err);
@@ -1929,6 +2368,42 @@ static char *handle_folders(json_object *params)
     return rpc_ok(arr);
 }
 
+static char *handle_pop3_messages_list(json_object *acct, const char *id, int limit)
+{
+    char errbuf[400] = "";
+    struct pop3 po;
+    if (pop3_login(&po, acct) != 0) {
+        snprintf(errbuf, sizeof(errbuf), "%s", po.err);
+        return rpc_err("POP3_ERROR", errbuf);
+    }
+    struct pop3_entry *es = NULL;
+    int n = 0;
+    if (pop3_fetch_entries(&po, &es, &n) != 0) {
+        snprintf(errbuf, sizeof(errbuf), "%s", po.err);
+        pop3_close_quiet(&po);
+        return rpc_err("POP3_ERROR", errbuf);
+    }
+    json_object *arr = json_object_new_array();
+    int start = n > limit ? n - limit : 0;
+    int fail = 0;
+    for (int i = n - 1; i >= start; i--) {
+        json_object *o = pop3_header_json(&po, id, &es[i], errbuf, sizeof(errbuf));
+        if (!o) { fail = 1; break; }
+        json_object_object_add(o, "uid", json_object_new_int64(es[i].uid));
+        json_object_object_add(o, "size", json_object_new_int64(es[i].size));
+        json_object_object_add(o, "seen", json_object_new_boolean(maildir_seen_get(id, "INBOX", es[i].uid)));
+        json_object_object_add(o, "folder", json_object_new_string("INBOX"));
+        json_object_array_add(arr, o);
+    }
+    pop3_entries_free(es, n);
+    pop3_close_quiet(&po);
+    if (fail) {
+        json_object_put(arr);
+        return rpc_err("POP3_ERROR", errbuf[0] ? errbuf : "读取邮件列表失败");
+    }
+    return rpc_ok(arr);
+}
+
 static char *handle_messages_list(json_object *params)
 {
     const char *id = jstr(params, "accountId", "");
@@ -1938,6 +2413,11 @@ static char *handle_messages_list(json_object *params)
     if (limit > 100) limit = 100;
     json_object *acct = find_account(id);
     if (!acct) return rpc_err("ACCOUNT_NOT_FOUND", "账号不存在");
+    if (strcmp(account_protocol(acct), "pop3") == 0) {
+        char *res = handle_pop3_messages_list(acct, id, limit);
+        json_object_put(acct);
+        return res;
+    }
     struct imap im;
     if (imap_login(&im, acct) != 0) {
         char e[400]; snprintf(e, sizeof(e), "%s", im.err);
@@ -2036,6 +2516,22 @@ static json_object *parsed_to_json(struct mail_parsed *p, long uid, const char *
     return o;
 }
 
+static char *message_get_parse_response(char *raw, size_t rawlen, long uid,
+                                         const char *folder, int cached)
+{
+    struct mail_parsed parsed;
+    parsed_init(&parsed);
+    parse_mime_part(raw, rawlen, &parsed, 0);
+    if (!parsed.text && parsed.html) {
+        parsed.text = sanitize_html(parsed.html, strlen(parsed.html));
+        parsed.text_len = strlen(parsed.text);
+    }
+    json_object *o = parsed_to_json(&parsed, uid, folder, cached);
+    parsed_free(&parsed);
+    free(raw);
+    return rpc_ok(o);
+}
+
 static char *handle_message_get(json_object *params)
 {
     const char *id = jstr(params, "accountId", "");
@@ -2049,6 +2545,43 @@ static char *handle_message_get(json_object *params)
     size_t rawlen = 0;
     int cached = 0;
     char errbuf[400] = "";
+
+    if (strcmp(account_protocol(acct), "pop3") == 0) {
+        struct pop3 po;
+        int login_ok = (pop3_login(&po, acct) == 0);
+        json_object_put(acct);
+        if (login_ok) {
+            long num = 0;
+            if (pop3_resolve_num(&po, uid, &num, NULL) == 0) {
+                char cmd[64];
+                snprintf(cmd, sizeof(cmd), "RETR %ld", num);
+                struct buf full = {0};
+                if (pop3_cmd_multi(&po, cmd, &full) == 0) {
+                    rawlen = full.len;
+                    raw = buf_detach(&full);
+                    if (raw) maildir_store(id, "INBOX", uid, raw, rawlen);
+                } else {
+                    snprintf(errbuf, sizeof(errbuf), "%s", po.err);
+                }
+                buf_free(&full);
+            } else {
+                snprintf(errbuf, sizeof(errbuf), "%s", po.err);
+            }
+            pop3_close_quiet(&po);
+        } else {
+            snprintf(errbuf, sizeof(errbuf), "%s", po.err);
+        }
+        if (!raw) {
+            raw = maildir_load(id, "INBOX", uid, &rawlen);
+            if (!raw) {
+                const char *msg = *errbuf ? errbuf : "未找到邮件内容";
+                return rpc_err("POP3_ERROR", msg);
+            }
+            cached = 1;
+        }
+        return message_get_parse_response(raw, rawlen, uid, "INBOX", cached);
+    }
+
     struct imap im;
     if (imap_login(&im, acct) == 0) {
         if (imap_select(&im, folder) == 0) {
@@ -2089,19 +2622,7 @@ static char *handle_message_get(json_object *params)
     } else {
         maildir_store(id, folder, uid, raw, rawlen);
     }
-
-    struct mail_parsed parsed;
-    parsed_init(&parsed);
-    parse_mime_part(raw, rawlen, &parsed, 0);
-    if (!parsed.text && parsed.html) {
-        /* plain fallback: strip tags roughly */
-        parsed.text = sanitize_html(parsed.html, strlen(parsed.html));
-        parsed.text_len = strlen(parsed.text);
-    }
-    json_object *o = parsed_to_json(&parsed, uid, folder, cached);
-    parsed_free(&parsed);
-    free(raw);
-    return rpc_ok(o);
+    return message_get_parse_response(raw, rawlen, uid, folder, cached);
 }
 
 static char *handle_set_flags(json_object *params)
@@ -2116,6 +2637,13 @@ static char *handle_set_flags(json_object *params)
         return rpc_err("INVALID_PARAMS", "invalid flag");
     json_object *acct = find_account(id);
     if (!acct) return rpc_err("ACCOUNT_NOT_FOUND", "账号不存在");
+    if (strcmp(account_protocol(acct), "pop3") == 0) {
+        json_object_put(acct);
+        if (strcmp(flag, "\\Seen") != 0)
+            return rpc_err("INVALID_PARAMS", "POP3 仅支持本地已读标记");
+        maildir_seen_set(id, "INBOX", uid, add ? 1 : 0);
+        return rpc_ok(json_object_new_object());
+    }
     struct imap im;
     if (imap_login(&im, acct) != 0) {
         char e[400]; snprintf(e, sizeof(e), "%s", im.err);
@@ -2144,6 +2672,38 @@ static char *handle_delete_message(json_object *params)
     if (uid <= 0) return rpc_err("INVALID_PARAMS", "uid is required");
     json_object *acct = find_account(id);
     if (!acct) return rpc_err("ACCOUNT_NOT_FOUND", "账号不存在");
+    if (strcmp(account_protocol(acct), "pop3") == 0) {
+        struct pop3 po;
+        char errbuf[400] = "";
+        int login_ok = (pop3_login(&po, acct) == 0);
+        json_object_put(acct);
+        if (!login_ok) {
+            snprintf(errbuf, sizeof(errbuf), "%s", po.err);
+            return rpc_err("POP3_ERROR", errbuf);
+        }
+        long num = 0;
+        int has_uidl = 0;
+        int ok = pop3_resolve_num(&po, uid, &num, &has_uidl) == 0 &&
+                 pop3_cmd_fmt(&po, "DELE %ld", num) == 0;
+        if (!ok) snprintf(errbuf, sizeof(errbuf), "%s", po.err);
+        if (ok && pop3_quit(&po) != 0) {
+            snprintf(errbuf, sizeof(errbuf), "%s", po.err);
+            ok = 0;
+        } else if (!ok) {
+            pop3_close_quiet(&po);
+        }
+        if (!ok) return rpc_err("POP3_ERROR", errbuf[0] ? errbuf : "删除邮件失败");
+        if (!has_uidl) {
+            /* Without UIDL, message numbers shift after deletion: drop numeric cache keys. */
+            char *dir = maildir_folder_dir(id, "INBOX");
+            char *idx = g_build_filename(dir, "index.json", NULL);
+            char *flg = g_build_filename(dir, "flags.json", NULL);
+            remove(idx);
+            remove(flg);
+            g_free(idx); g_free(flg); g_free(dir);
+        }
+        return rpc_ok(json_object_new_object());
+    }
     struct imap im;
     if (imap_login(&im, acct) != 0) {
         char e[400]; snprintf(e, sizeof(e), "%s", im.err);
