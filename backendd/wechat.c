@@ -30,6 +30,8 @@ struct wx_state {
     json_object *contacts;
     json_object *chats;
     char cookie_path[PATH_MAX];
+    char session_path[PATH_MAX];
+    char session_dir[PATH_MAX];
     char qr_path[PATH_MAX];
 };
 
@@ -162,6 +164,14 @@ static const char *wx_redirect_uri(void)
         return buf;
     }
     return "https://wx.qq.com/cgi-bin/mmwebwx-bin/webwxnewloginpage";
+}
+
+static void wx_cookie_ensure(void)
+{
+    if (!g_wx.cookie_path[0]) return;
+    int fd = open(g_wx.cookie_path, O_CREAT | O_RDWR, 0600);
+    if (fd >= 0) close(fd);
+    chmod(g_wx.cookie_path, 0600);
 }
 
 static void wx_cookie_reset(void)
@@ -353,6 +363,159 @@ static int wx_obj_int(json_object *obj, const char *key, int fallback)
     return json_object_get_int(v);
 }
 
+
+static void wx_clear_locked(void);
+
+static int wx_write_private_file(const char *path, const char *data, size_t len)
+{
+    if (!path || !*path || !data) return -1;
+    char tmp[PATH_MAX];
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) return -1;
+    int fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    fchmod(fd, 0600);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(tmp);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    fsync(fd);
+    close(fd);
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    chmod(path, 0600);
+    return 0;
+}
+
+static char *wx_read_private_file(const char *path, size_t *out_len)
+{
+    if (out_len) *out_len = 0;
+    if (!path || !*path) return NULL;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) {
+        close(fd);
+        return NULL;
+    }
+    if (st.st_uid != getuid()) { close(fd); return NULL; }
+    if ((st.st_mode & 077) != 0) chmod(path, 0600);
+    size_t cap = (size_t)st.st_size;
+    char *buf = g_malloc(cap + 1);
+    size_t off = 0;
+    while (off < cap) {
+        ssize_t r = read(fd, buf + off, cap - off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            g_free(buf);
+            close(fd);
+            return NULL;
+        }
+        if (r == 0) break;
+        off += (size_t)r;
+    }
+    close(fd);
+    buf[off] = '\0';
+    if (out_len) *out_len = off;
+    return buf;
+}
+
+static void wx_persist_clear(void)
+{
+    if (g_wx.session_path[0]) unlink(g_wx.session_path);
+}
+
+static void wx_save_session_locked(void)
+{
+    if (!g_wx.logged_in || !g_wx.base_url || !g_wx.skey || !g_wx.wxsid ||
+        !g_wx.wxuin || !g_wx.pass_ticket || !g_wx.self_user || !g_wx.session_path[0])
+        return;
+    json_object *o = json_object_new_object();
+    json_object_object_add(o, "version", json_object_new_int(1));
+    json_object_object_add(o, "base_url", json_object_new_string(g_wx.base_url));
+    json_object_object_add(o, "push_url", json_object_new_string(g_wx.push_url ? g_wx.push_url : g_wx.base_url));
+    json_object_object_add(o, "skey", json_object_new_string(g_wx.skey));
+    json_object_object_add(o, "wxsid", json_object_new_string(g_wx.wxsid));
+    json_object_object_add(o, "wxuin", json_object_new_string(g_wx.wxuin));
+    json_object_object_add(o, "pass_ticket", json_object_new_string(g_wx.pass_ticket));
+    json_object_object_add(o, "self_user", json_object_new_string(g_wx.self_user));
+    json_object_object_add(o, "self_nick", json_object_new_string(g_wx.self_nick ? g_wx.self_nick : ""));
+    if (g_wx.sync_key) json_object_object_add(o, "sync_key", json_object_get(g_wx.sync_key));
+    if (g_wx.contacts) json_object_object_add(o, "contacts", json_object_get(g_wx.contacts));
+    else json_object_object_add(o, "contacts", json_object_new_array());
+    if (g_wx.chats) json_object_object_add(o, "chats", json_object_get(g_wx.chats));
+    else json_object_object_add(o, "chats", json_object_new_array());
+    const char *text = json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN);
+    wx_write_private_file(g_wx.session_path, text, strlen(text));
+    json_object_put(o);
+}
+
+static int wx_persist_load(void)
+{
+    if (!g_wx.session_path[0]) return -1;
+    struct stat cst;
+    if (stat(g_wx.cookie_path, &cst) != 0 || !S_ISREG(cst.st_mode) || cst.st_size <= 0) {
+        unlink(g_wx.session_path);
+        return -1;
+    }
+    size_t len = 0;
+    char *text = wx_read_private_file(g_wx.session_path, &len);
+    if (!text) return -1;
+    json_object *o = json_tokener_parse(text);
+    g_free(text);
+    if (!o || !json_object_is_type(o, json_type_object)) {
+        if (o) json_object_put(o);
+        unlink(g_wx.session_path);
+        return -1;
+    }
+    const char *base = wx_obj_str(o, "base_url");
+    const char *push = wx_obj_str(o, "push_url");
+    const char *skey = wx_obj_str(o, "skey");
+    const char *wxsid = wx_obj_str(o, "wxsid");
+    const char *wxuin = wx_obj_str(o, "wxuin");
+    const char *pt = wx_obj_str(o, "pass_ticket");
+    const char *self = wx_obj_str(o, "self_user");
+    const char *nick = wx_obj_str(o, "self_nick");
+    if (!*base || !*skey || !*wxsid || !*wxuin || !*pt || !*self) {
+        json_object_put(o);
+        unlink(g_wx.session_path);
+        return -1;
+    }
+    json_object *sk = wx_obj_get(o, "sync_key");
+    json_object *contacts = wx_obj_get(o, "contacts");
+    json_object *chats = wx_obj_get(o, "chats");
+    if (contacts && !json_object_is_type(contacts, json_type_array)) contacts = NULL;
+    if (chats && !json_object_is_type(chats, json_type_array)) chats = NULL;
+    pthread_mutex_lock(&g_wx.mu);
+    wx_clear_locked();
+    wx_set_string(&g_wx.base_url, base);
+    wx_set_string(&g_wx.push_url, *push ? push : base);
+    wx_set_string(&g_wx.skey, skey);
+    wx_set_string(&g_wx.wxsid, wxsid);
+    wx_set_string(&g_wx.wxuin, wxuin);
+    wx_set_string(&g_wx.pass_ticket, pt);
+    wx_set_string(&g_wx.self_user, self);
+    wx_set_string(&g_wx.self_nick, nick);
+    g_wx.sync_key = sk ? json_object_get(sk) : NULL;
+    g_wx.have_sync_key = g_wx.sync_key ? 1 : 0;
+    g_wx.contacts = contacts ? json_object_get(contacts) : json_object_new_array();
+    g_wx.chats = chats ? json_object_get(chats) : json_object_new_array();
+    g_wx.logged_in = 1;
+    g_strlcpy(g_wx.login_state, "confirmed", sizeof(g_wx.login_state));
+    pthread_mutex_unlock(&g_wx.mu);
+    json_object_put(o);
+    return 0;
+}
+
 static int wx_contact_exists(json_object *arr, const char *username)
 {
     if (!arr || !username || !*username) return 0;
@@ -454,6 +617,7 @@ static json_object *wechat_qr(char **err_code, char **err_msg)
     wx_clear_locked();
     g_strlcpy(g_wx.login_state, "loading", sizeof(g_wx.login_state));
     pthread_mutex_unlock(&g_wx.mu);
+    wx_persist_clear();
     wx_cookie_reset();
     unlink(g_wx.qr_path);
 
@@ -838,6 +1002,7 @@ static int wx_auth_init_login(const char *redirect_uri_in, int sid, char **err_c
         g_wx.logged_in = 1;
         g_strlcpy(g_wx.login_state, "confirmed", sizeof(g_wx.login_state));
         wx_set_string(&g_wx.last_error, NULL);
+        wx_save_session_locked();
     } else {
         json_object_put(contacts);
         json_object_put(chats);
@@ -944,12 +1109,15 @@ static json_object *wechat_sync(char **err_code, char **err_msg)
     wx_buf_free(&b);
     if (retcode != 0) {
         pthread_mutex_lock(&g_wx.mu);
+        int cleared = 0;
         if (sid == g_wx.session_id) {
             wx_clear_locked();
             g_strlcpy(g_wx.login_state, "expired", sizeof(g_wx.login_state));
             wx_set_string(&g_wx.last_error, "登录已失效，请重新扫码");
+            cleared = 1;
         }
         pthread_mutex_unlock(&g_wx.mu);
+        if (cleared) { wx_persist_clear(); wx_cookie_reset(); }
         g_free(base); g_free(push); g_free(skey); g_free(sid_s); g_free(uin); g_free(pt); json_object_put(sk);
         json_object *r = json_object_new_object();
         json_object_object_add(r, "selector", json_object_new_int(0));
@@ -1000,12 +1168,15 @@ static json_object *wechat_sync(char **err_code, char **err_msg)
     if (ret != 0) {
         json_object_put(resp);
         pthread_mutex_lock(&g_wx.mu);
+        int cleared = 0;
         if (sid == g_wx.session_id) {
             wx_clear_locked();
             g_strlcpy(g_wx.login_state, "expired", sizeof(g_wx.login_state));
             wx_set_string(&g_wx.last_error, "登录已失效，请重新扫码");
+            cleared = 1;
         }
         pthread_mutex_unlock(&g_wx.mu);
+        if (cleared) { wx_persist_clear(); wx_cookie_reset(); }
         g_free(base); g_free(push); g_free(skey); g_free(sid_s); g_free(uin); g_free(pt); json_object_put(sk);
         json_object *r = json_object_new_object();
         json_object_object_add(r, "selector", json_object_new_int(0));
@@ -1019,6 +1190,7 @@ static json_object *wechat_sync(char **err_code, char **err_msg)
         if (g_wx.sync_key) json_object_put(g_wx.sync_key);
         g_wx.sync_key = json_object_get(newsk);
         g_wx.have_sync_key = 1;
+        wx_save_session_locked();
     }
     pthread_mutex_unlock(&g_wx.mu);
     json_object *res = json_object_new_object();
@@ -1125,6 +1297,7 @@ static void wx_reset_session(const char *state, const char *error)
     g_strlcpy(g_wx.login_state, state ? state : "idle", sizeof(g_wx.login_state));
     wx_set_string(&g_wx.last_error, error);
     pthread_mutex_unlock(&g_wx.mu);
+    wx_persist_clear();
     wx_cookie_reset();
     unlink(g_wx.qr_path);
 }
@@ -1174,14 +1347,37 @@ static json_object *wechat_call(const char *method, json_object *params, char **
 
 static void wechat_init_paths(void)
 {
-    snprintf(g_wx.cookie_path, sizeof(g_wx.cookie_path), "/tmp/ok-de-wechat-%d.cookies", (int)getpid());
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    int n = -1;
+    if (xdg && *xdg) {
+        n = snprintf(g_wx.session_dir, sizeof(g_wx.session_dir), "%s/ok-de/wechat", xdg);
+    } else if (home && *home) {
+        n = snprintf(g_wx.session_dir, sizeof(g_wx.session_dir), "%s/.config/ok-de/wechat", home);
+    }
+    if (n <= 0 || (size_t)n >= sizeof(g_wx.session_dir)) {
+        snprintf(g_wx.session_dir, sizeof(g_wx.session_dir), "/tmp/ok-de-wechat-%lu", (unsigned long)getuid());
+    }
+    g_mkdir_with_parents(g_wx.session_dir, 0700);
+    chmod(g_wx.session_dir, 0700);
+    snprintf(g_wx.cookie_path, sizeof(g_wx.cookie_path), "%s/cookies.txt", g_wx.session_dir);
+    snprintf(g_wx.session_path, sizeof(g_wx.session_path), "%s/session.json", g_wx.session_dir);
     snprintf(g_wx.qr_path, sizeof(g_wx.qr_path), "/tmp/ok-de-wechat-%d-qr.png", (int)getpid());
-    wx_cookie_reset();
+    wx_cookie_ensure();
+    if (wx_persist_load() != 0) {
+        pthread_mutex_lock(&g_wx.mu);
+        wx_clear_locked();
+        g_strlcpy(g_wx.login_state, "idle", sizeof(g_wx.login_state));
+        pthread_mutex_unlock(&g_wx.mu);
+    }
 }
 
 static void wechat_shutdown(void)
 {
-    wx_reset_session("idle", "");
-    unlink(g_wx.cookie_path);
+    /* Keep the persisted web session for the next backendd start. */
+    pthread_mutex_lock(&g_wx.mu);
+    wx_clear_locked();
+    g_strlcpy(g_wx.login_state, "idle", sizeof(g_wx.login_state));
+    pthread_mutex_unlock(&g_wx.mu);
     unlink(g_wx.qr_path);
 }
