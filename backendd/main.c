@@ -1087,6 +1087,7 @@ static json_object *files_open(json_object *params, char **err_code, char **err_
 }
 
 #define OKDE_TEXT_LIMIT (2 * 1024 * 1024)
+#define OKDE_BINARY_LIMIT (32 * 1024 * 1024)
 #define OKDE_APPDATA_LIMIT (1024 * 1024)
 
 static json_object *files_read_text(json_object *params, char **err_code, char **err_msg)
@@ -1190,6 +1191,71 @@ static json_object *files_write_text(json_object *params, char **err_code, char 
     json_object_object_add(res, "path", json_object_new_string(path));
     json_object_object_add(res, "size", json_object_new_int64((int64_t)len));
     stat(path, &st);
+    json_object_object_add(res, "mtime", json_object_new_int64((int64_t)st.st_mtime));
+    g_free(path);
+    return res;
+}
+
+static json_object *files_write_base64(json_object *params, char **err_code, char **err_msg)
+{
+    const char *raw = param_str(params, "path");
+    const char *b64 = param_str(params, "data");
+    if (!raw || !*raw || !b64 || !*b64) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "path and data are required");
+        return NULL;
+    }
+    if (strncmp(b64, "base64,", 7) == 0) b64 += 7;
+    size_t b64len = strlen(b64);
+    if (b64len > (OKDE_BINARY_LIMIT / 3 + 1) * 4 + 16) {
+        set_error(err_code, err_msg, "TOO_LARGE", "binary content exceeds 32 MB limit");
+        return NULL;
+    }
+    gsize len = 0;
+    guchar *decoded = g_base64_decode(b64, &len);
+    if (!decoded) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "invalid base64 data");
+        return NULL;
+    }
+    if (len > OKDE_BINARY_LIMIT) {
+        g_free(decoded);
+        set_error(err_code, err_msg, "TOO_LARGE", "binary content exceeds 32 MB limit");
+        return NULL;
+    }
+    char *path = g_canonicalize_filename(raw, NULL);
+    if (!path_allowed(path)) {
+        g_free(decoded);
+        set_error(err_code, err_msg, "AUTH_DENIED", "invalid path");
+        g_free(path);
+        return NULL;
+    }
+    struct stat st;
+    if (lstat(path, &st) == 0 && !S_ISREG(st.st_mode)) {
+        g_free(decoded);
+        set_error(err_code, err_msg, "INVALID_PARAMS", "target is not a regular file");
+        g_free(path);
+        return NULL;
+    }
+    char *dir = g_path_get_dirname(path);
+    if (access(dir, W_OK) != 0) {
+        set_error(err_code, err_msg, "IO_ERROR", g_strerror(errno));
+        g_free(dir);
+        g_free(decoded);
+        g_free(path);
+        return NULL;
+    }
+    g_free(dir);
+    if (!g_file_set_contents(path, (const char *)decoded, (gssize)len, NULL)) {
+        g_free(decoded);
+        set_error(err_code, err_msg, "IO_ERROR", "failed to save file");
+        g_free(path);
+        return NULL;
+    }
+    g_free(decoded);
+    g_chmod(path, 0644);
+    stat(path, &st);
+    json_object *res = json_object_new_object();
+    json_object_object_add(res, "path", json_object_new_string(path));
+    json_object_object_add(res, "size", json_object_new_int64((int64_t)len));
     json_object_object_add(res, "mtime", json_object_new_int64((int64_t)st.st_mtime));
     g_free(path);
     return res;
@@ -1611,6 +1677,7 @@ static json_object *dispatch(const char *method, json_object *params,
     if (strcmp(method, "files.open") == 0) return files_open(params, err_code, err_msg);
     if (strcmp(method, "files.readText") == 0) return files_read_text(params, err_code, err_msg);
     if (strcmp(method, "files.writeText") == 0) return files_write_text(params, err_code, err_msg);
+    if (strcmp(method, "files.writeBase64") == 0) return files_write_base64(params, err_code, err_msg);
     if (strcmp(method, "appdata.load") == 0) return appdata_load(params, err_code, err_msg);
     if (strcmp(method, "appdata.save") == 0) return appdata_save(params, err_code, err_msg);
 

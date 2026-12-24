@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de 画图</title>
+<link rel="stylesheet" href="common/okde.css">
+<link rel="stylesheet" href="common/apps.css">
+<style>
+  #paint-wrap { flex-direction: column; }
+  #toolbar { gap: 3px; padding: 4px 5px; }
+  .toolbtn { min-width: 38px; padding: 3px 6px; }
+  .toolbtn.active { background: linear-gradient(#cfe4fa, #a9ccef); border-color: #1d5fa6; font-weight: bold; }
+  .sep { width: 1px; height: 22px; background: #b9b5aa; margin: 0 2px; }
+  .swatch { width: 16px; height: 16px; padding: 0; border: 1px solid #777; cursor: pointer; border-radius: 2px; }
+  .swatch.active { outline: 2px solid #1d5fa6; outline-offset: 1px; }
+  #color-hex { width: 66px; font-family: var(--mono); font-size: 12px; }
+  #width-range { width: 68px; }
+  #width-label { min-width: 26px; display: inline-block; text-align: right; font-size: 12px; }
+  .chk { font-size: 12px; display: inline-flex; align-items: center; gap: 3px; }
+  #workspace {
+    flex: 1 1 auto; min-height: 0; overflow: auto; padding: 10px;
+    background: #c9cdd3; display: flex; align-items: center; justify-content: center;
+  }
+  #board {
+    background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.35);
+    max-width: 100%; max-height: 100%; cursor: crosshair;
+    touch-action: none; -ms-touch-action: none;
+  }
+  #paint-statusbar {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+    padding: 3px 8px; background: #e8e6df; border-top: 1px solid #c2bfb6;
+    font-size: 12px; color: #444;
+  }
+  #paint-statusbar .spacer { flex: 1 1 auto; }
+  #status.err { color: #a6261b; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title">画图</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body" id="paint-wrap">
+    <div class="app-toolbar" id="toolbar">
+      <button class="app-btn toolbtn active" data-tool="pen">画笔</button>
+      <button class="app-btn toolbtn" data-tool="eraser">橡皮</button>
+      <button class="app-btn toolbtn" data-tool="line">直线</button>
+      <button class="app-btn toolbtn" data-tool="rect">矩形</button>
+      <button class="app-btn toolbtn" data-tool="ellipse">椭圆</button>
+      <span class="sep"></span>
+      <button class="swatch" data-color="#1a1a2e" title="#1a1a2e" style="background:#1a1a2e"></button>
+      <button class="swatch" data-color="#d32f2f" title="#d32f2f" style="background:#d32f2f"></button>
+      <button class="swatch" data-color="#ef6c00" title="#ef6c00" style="background:#ef6c00"></button>
+      <button class="swatch" data-color="#f9a825" title="#f9a825" style="background:#f9a825"></button>
+      <button class="swatch" data-color="#2e7d32" title="#2e7d32" style="background:#2e7d32"></button>
+      <button class="swatch" data-color="#1565c0" title="#1565c0" style="background:#1565c0"></button>
+      <button class="swatch" data-color="#6a1b9a" title="#6a1b9a" style="background:#6a1b9a"></button>
+      <button class="swatch" data-color="#ffffff" title="#ffffff" style="background:#ffffff"></button>
+      <input id="color-hex" class="app-input" value="#1a1a2e" maxlength="7" title="颜色（#RRGGBB）">
+      <span class="sep"></span>
+      <label class="chk">粗细 <input id="width-range" type="range" min="1" max="40" value="4"></label>
+      <span id="width-label">4</span>
+      <label class="chk"><input id="fill-shape" type="checkbox"> 填充</label>
+      <span class="spacer"></span>
+      <button class="app-btn" id="btn-undo">撤销</button>
+      <button class="app-btn" id="btn-redo">重做</button>
+      <button class="app-btn" id="btn-clear">清空</button>
+      <button class="app-btn primary" id="btn-export">导出 PNG</button>
+    </div>
+    <div id="workspace">
+      <canvas id="board" width="900" height="560"></canvas>
+    </div>
+    <div id="paint-statusbar">
+      <span id="status">准备就绪</span>
+      <span class="spacer"></span>
+      <span id="hint">Ctrl+Z 撤销 · Ctrl+Y 重做</span>
+    </div>
+  </div>
+</div>
+<script src="common/okde.js"></script>
+<script src="paint.js"></script>
+</body>
+</html>

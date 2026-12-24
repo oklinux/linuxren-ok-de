@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=画图
+Name[en]=Paint
+Comment=简单画图与标注
+Exec=ok-de-paint
+Icon=applications-graphics
+Terminal=false
+Categories=Graphics;
