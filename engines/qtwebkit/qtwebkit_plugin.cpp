@@ -226,6 +226,7 @@ QString surfaceTitle(const char *kind)
     if (strcmp(kind, "ok-de-burn") == 0) return QStringLiteral("ok-de 光盘刻录");
     if (strcmp(kind, "ok-de-screenrecord") == 0) return QStringLiteral("ok-de 录屏");
     if (strcmp(kind, "ok-de-livecast") == 0) return QStringLiteral("ok-de 直播助手");
+    if (strcmp(kind, "ok-de-wechat") == 0) return QStringLiteral("ok-de 网页版微信");
     if (strcmp(kind, "ok-de-editor") == 0) return QStringLiteral("ok-de 文本编辑器");
     if (strcmp(kind, "ok-de-calendar") == 0) return QStringLiteral("ok-de 日历");
     if (strcmp(kind, "ok-de-browser") == 0) return QStringLiteral("ok-de 浏览器");

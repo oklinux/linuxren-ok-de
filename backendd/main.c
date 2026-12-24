@@ -4191,6 +4191,8 @@ static void live_shutdown(void)
 /* Request dispatch                                                   */
 /* ------------------------------------------------------------------ */
 
+#include "wechat.c"
+
 static json_object *dispatch(const char *method, json_object *params,
                              char **err_code, char **err_msg)
 {
@@ -4329,6 +4331,7 @@ static json_object *dispatch(const char *method, json_object *params,
     if (strcmp(method, "live.start") == 0) return live_start(params, err_code, err_msg);
     if (strcmp(method, "live.stop") == 0) return live_stop();
     if (strcmp(method, "live.pickRegion") == 0) return live_pick_region(err_code, err_msg);
+    if (g_str_has_prefix(method, "wechat.")) return wechat_call(method, params, err_code, err_msg);
     if (strcmp(method, "burn.erase") == 0) return burn_erase(params, err_code, err_msg);
     if (strcmp(method, "burn.cancel") == 0) return burn_cancel();
 
@@ -4524,6 +4527,8 @@ int main(int argc, char **argv)
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
+    wechat_init_paths();
+
     while (g_running) {
         struct pollfd pfd = {.fd = srv, .events = POLLIN};
         int pr = poll(&pfd, 1, 500);
@@ -4553,6 +4558,7 @@ int main(int argc, char **argv)
 
     record_shutdown();
     live_shutdown();
+    wechat_shutdown();
     close(srv);
     unlink(g_socket_path);
     g_free(g_socket_path);

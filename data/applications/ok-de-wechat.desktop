@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=网页版微信
+Name[en]=WeChat Web
+Comment=通过网页版微信协议登录并收发消息
+Exec=ok-de-wechat
+Icon=internet-chat
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
