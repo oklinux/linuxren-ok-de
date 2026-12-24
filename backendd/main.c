@@ -1571,6 +1571,8 @@ struct burn_job {
     char *label;
     int speed;
     char write_mode[16];
+    char target_type[16];
+    long long total_bytes;
     int dummy;
     int eject;
     char erase_mode[16];
@@ -1638,6 +1640,91 @@ static char *burn_read_text_file(const char *path)
         n--;
     buf[n] = '\0';
     return n ? g_strdup(buf) : NULL;
+}
+
+static int burn_device_name_sd_ok(const char *dev)
+{
+    if (!dev || strncmp(dev, "/dev/sd", 7) != 0) return 0;
+    const char *p = dev + 7;
+    if (!*p) return 0;
+    while (*p) {
+        if (*p < 'a' || *p > 'z') return 0;
+        p++;
+    }
+    return 1;
+}
+
+static int burn_device_mounted_tree(const char *dev)
+{
+    FILE *f = fopen("/proc/self/mounts", "r");
+    if (!f) return 0;
+    char line[2048];
+    size_t dlen = strlen(dev);
+    int mounted = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char *sp = strchr(line, ' ');
+        if (!sp) continue;
+        *sp = '\0';
+        if (strncmp(line, dev, dlen) != 0) continue;
+        char c = line[dlen];
+        if (c == '\0' || isdigit((unsigned char)c) || c == 'p') { mounted = 1; break; }
+    }
+    fclose(f);
+    return mounted;
+}
+
+static int burn_usb_block(const char *name)
+{
+    char base[256], rp[PATH_MAX];
+    snprintf(base, sizeof(base), "/sys/block/%s", name);
+    if (realpath(base, rp) && strstr(rp, "/usb")) return 1;
+    if (strncmp(name, "sd", 2) == 0) {
+        char p[300];
+        snprintf(p, sizeof(p), "%s/removable", base);
+        char *rem = burn_read_text_file(p);
+        int yes = rem && strcmp(rem, "1") == 0;
+        g_free(rem);
+        if (yes) return 1;
+    }
+    return 0;
+}
+
+static int burn_block_readonly(const char *name)
+{
+    char p[300];
+    snprintf(p, sizeof(p), "/sys/block/%s/ro", name);
+    char *v = burn_read_text_file(p);
+    int ro = v && strcmp(v, "1") == 0;
+    g_free(v);
+    return ro;
+}
+
+static void burn_usb_partitions_json(json_object *o, const char *name)
+{
+    json_object *parts = json_object_new_array();
+    char base[256];
+    snprintf(base, sizeof(base), "/sys/block/%s", name);
+    DIR *d = opendir(base);
+    if (d) {
+        struct dirent *ent;
+        size_t nl = strlen(name);
+        while ((ent = readdir(d)) != NULL) {
+            const char *pn = ent->d_name;
+            if (strncmp(pn, name, nl) != 0 || pn[nl] == '\0') continue;
+            char pp[640];
+            snprintf(pp, sizeof(pp), "%s/%s/partition", base, pn);
+            if (access(pp, F_OK) == 0)
+                json_object_array_add(parts, json_object_new_string(pn));
+        }
+        closedir(d);
+    }
+    json_object_object_add(o, "partitions", parts);
+}
+
+static const char *burn_test_usb_image(void)
+{
+    const char *p = getenv("OKDE_BURN_TEST_USB_IMAGE");
+    return (p && *p) ? p : NULL;
 }
 
 static const char *burn_media_status(const char *dev)
@@ -1716,13 +1803,87 @@ static json_object *burn_devices(void)
         g_free(names[i]);
     }
     json_object_object_add(res, "devices", arr);
+
+    json_object *usbarr = json_object_new_array();
+    char *unames[64];
+    int nun = 0;
+    DIR *bd = opendir("/sys/block");
+    if (bd) {
+        struct dirent *ent;
+        while ((ent = readdir(bd)) != NULL && nun < 64) {
+            const char *n = ent->d_name;
+            if (strncmp(n, "sd", 2) != 0 && strncmp(n, "mmcblk", 6) != 0) continue;
+            if (!burn_usb_block(n)) continue;
+            char dp[128];
+            snprintf(dp, sizeof(dp), "/dev/%.64s", n);
+            struct stat st;
+            if (stat(dp, &st) == 0 && S_ISBLK(st.st_mode))
+                unames[nun++] = g_strdup(n);
+        }
+        closedir(bd);
+    }
+    qsort(unames, (size_t)nun, sizeof(unames[0]), burn_dev_name_cmp);
+    for (int i = 0; i < nun; i++) {
+        char devpath[128], base[256];
+        snprintf(devpath, sizeof(devpath), "/dev/%s", unames[i]);
+        snprintf(base, sizeof(base), "/sys/block/%s", unames[i]);
+        char *vp = g_strdup_printf("%s/device/vendor", base);
+        char *mp = g_strdup_printf("%s/device/model", base);
+        char *sp = g_strdup_printf("%s/size", base);
+        char *vendor = burn_read_text_file(vp);
+        char *model = burn_read_text_file(mp);
+        char *size_s = burn_read_text_file(sp);
+        g_free(vp); g_free(mp); g_free(sp);
+        unsigned long long sectors = size_s ? strtoull(size_s, NULL, 10) : 0;
+        json_object *o = json_object_new_object();
+        json_object_object_add(o, "path", json_object_new_string(devpath));
+        json_object_object_add(o, "name", json_object_new_string(unames[i]));
+        json_object_object_add(o, "vendor", json_object_new_string(vendor ? vendor : ""));
+        json_object_object_add(o, "model", json_object_new_string(model ? model : ""));
+        char display[256];
+        if (vendor && model) snprintf(display, sizeof(display), "%s %s", vendor, model);
+        else if (model) snprintf(display, sizeof(display), "%s", model);
+        else snprintf(display, sizeof(display), "USB 存储设备 %s", unames[i]);
+        json_object_object_add(o, "displayName", json_object_new_string(display));
+        json_object_object_add(o, "capacity", json_object_new_int64((int64_t)(sectors * 512ULL)));
+        int ro = burn_block_readonly(unames[i]);
+        int mounted = burn_device_mounted_tree(devpath);
+        json_object_object_add(o, "status", json_object_new_string(mounted ? "mounted" : (ro ? "readonly" : "ready")));
+        json_object_object_add(o, "mounted", json_object_new_boolean(mounted));
+        json_object_object_add(o, "readonly", json_object_new_boolean(ro));
+        burn_usb_partitions_json(o, unames[i]);
+        json_object_array_add(usbarr, o);
+        g_free(vendor); g_free(model); g_free(size_s); g_free(unames[i]);
+    }
+    const char *testimg = burn_test_usb_image();
+    if (testimg) {
+        struct stat tst;
+        if (stat(testimg, &tst) == 0 && S_ISREG(tst.st_mode)) {
+            json_object *to = json_object_new_object();
+            json_object_object_add(to, "path", json_object_new_string(testimg));
+            json_object_object_add(to, "name", json_object_new_string("test-usb"));
+            json_object_object_add(to, "vendor", json_object_new_string("Test"));
+            json_object_object_add(to, "model", json_object_new_string("USB image"));
+            json_object_object_add(to, "displayName", json_object_new_string("测试 U 盘镜像"));
+            json_object_object_add(to, "capacity", json_object_new_int64((int64_t)tst.st_size));
+            json_object_object_add(to, "status", json_object_new_string("ready"));
+            json_object_object_add(to, "mounted", json_object_new_boolean(0));
+            json_object_object_add(to, "readonly", json_object_new_boolean(0));
+            json_object_object_add(to, "partitions", json_object_new_array());
+            json_object_object_add(to, "test", json_object_new_boolean(1));
+            json_object_array_add(usbarr, to);
+        }
+    }
+    json_object_object_add(res, "usbDevices", usbarr);
     char *wodim = burn_find_program("wodim");
     char *geniso = burn_find_program("genisoimage");
     char *mkiso = burn_find_program("mkisofs");
+    char *dd = burn_find_program("dd");
     json_object_object_add(res, "hasWodim", json_object_new_boolean(wodim != NULL));
     json_object_object_add(res, "hasGenisoimage", json_object_new_boolean(geniso != NULL || mkiso != NULL));
+    json_object_object_add(res, "hasDd", json_object_new_boolean(dd != NULL));
     json_object_object_add(res, "wodimPath", json_object_new_string(wodim ? wodim : ""));
-    g_free(wodim); g_free(geniso); g_free(mkiso);
+    g_free(wodim); g_free(geniso); g_free(mkiso); g_free(dd);
     return res;
 }
 
@@ -1752,27 +1913,43 @@ static void burn_emit_state(const char *state, int percent, const char *message)
     burn_emit(id, state, pct, NULL, message, INT_MIN);
 }
 
-static int burn_line_percent(const char *line)
+static int burn_line_percent(const char *line, long long total_bytes)
 {
     const char *mb = strstr(line, " MB written");
-    if (!mb) return -1;
-    const char *of = NULL;
-    for (const char *q = line; q + 4 <= mb; q++) {
-        if (strncmp(q, " of ", 4) == 0) { of = q; break; }
+    if (mb) {
+        const char *of = NULL;
+        for (const char *q = line; q + 4 <= mb; q++) {
+            if (strncmp(q, " of ", 4) == 0) { of = q; break; }
+        }
+        if (!of) return -1;
+        const char *start = of;
+        while (start > line && (isdigit((unsigned char)start[-1]) || start[-1] == ' ')) start--;
+        long a = strtol(start, NULL, 10);
+        long b = strtol(of + 4, NULL, 10);
+        if (b <= 0 || a < 0) return -1;
+        int pct = (int)((a * 100 + b / 2) / b);
+        if (pct < 0) pct = 0;
+        if (pct > 99) pct = 99;
+        return pct;
     }
-    if (!of) return -1;
-    const char *start = of;
-    while (start > line && (isdigit((unsigned char)start[-1]) || start[-1] == ' ')) start--;
-    long a = strtol(start, NULL, 10);
-    long b = strtol(of + 4, NULL, 10);
-    if (b <= 0 || a < 0) return -1;
-    int pct = (int)((a * 100 + b / 2) / b);
-    if (pct < 0) pct = 0;
-    if (pct > 99) pct = 99;
-    return pct;
+    if (total_bytes > 0 && strstr(line, "copied")) {
+        const char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!isdigit((unsigned char)*p)) return -1;
+        errno = 0;
+        char *end = NULL;
+        unsigned long long bytes = strtoull(p, &end, 10);
+        if (end == p || errno) return -1;
+        long long pct = (long long)((bytes * 100ULL) / (unsigned long long)total_bytes);
+        if (pct < 0) pct = 0;
+        if (pct > 99) pct = 99;
+        return (int)pct;
+    }
+    return -1;
 }
 
-static void burn_log_line(const char *job_id, const char *state, int parse_progress, const char *raw)
+static void burn_log_line(const char *job_id, const char *state, int parse_progress,
+                          long long total_bytes, const char *raw)
 {
     char line[1024];
     g_strlcpy(line, raw ? raw : "", sizeof(line));
@@ -1780,7 +1957,7 @@ static void burn_log_line(const char *job_id, const char *state, int parse_progr
     while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t'))
         line[--len] = '\0';
     if (!len) return;
-    int pct = parse_progress ? burn_line_percent(line) : -1;
+    int pct = parse_progress ? burn_line_percent(line, total_bytes) : -1;
     int out_pct;
     char id[48];
     pthread_mutex_lock(&g_burn_mu);
@@ -1801,8 +1978,28 @@ static int burn_is_canceled(void)
     return c;
 }
 
+extern char **environ;
+
+static char **burn_child_env(void)
+{
+    size_t n = 0;
+    while (environ && environ[n]) n++;
+    char **env = calloc(n + 3, sizeof(char *));
+    if (!env) return NULL;
+    size_t j = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (strncmp(environ[i], "LC_ALL=", 7) == 0 || strncmp(environ[i], "LANG=", 5) == 0)
+            continue;
+        env[j++] = environ[i];
+    }
+    env[j++] = (char *)"LC_ALL=C";
+    env[j++] = (char *)"LANG=C";
+    env[j] = NULL;
+    return env;
+}
+
 /* Returns child exit status, 127 on spawn failure, -2 if canceled. */
-static int burn_run_cmd(char *const argv[], const char *state, int parse_progress)
+static int burn_run_cmd(char *const argv[], const char *state, int parse_progress, long long total_bytes)
 {
     char id[48];
     pthread_mutex_lock(&g_burn_mu);
@@ -1812,8 +2009,10 @@ static int burn_run_cmd(char *const argv[], const char *state, int parse_progres
 
     int pipefd[2];
     if (pipe(pipefd) != 0) return 127;
+    char **envp = burn_child_env();
     pid_t pid = fork();
     if (pid < 0) {
+        free(envp);
         close(pipefd[0]); close(pipefd[1]);
         return 127;
     }
@@ -1823,10 +2022,11 @@ static int burn_run_cmd(char *const argv[], const char *state, int parse_progres
         dup2(pipefd[1], STDOUT_FILENO);
         dup2(pipefd[1], STDERR_FILENO);
         close(pipefd[1]);
-        execvp(argv[0], argv);
+        execve(argv[0], argv, envp ? envp : environ);
         fprintf(stderr, "无法执行 %s: %s\n", argv[0], strerror(errno));
         _exit(127);
     }
+    free(envp);
     close(pipefd[1]);
     setpgid(pid, pid);
     pthread_mutex_lock(&g_burn_mu);
@@ -1850,27 +2050,27 @@ static int burn_run_cmd(char *const argv[], const char *state, int parse_progres
             if (ch == '\r') {
                 if (llen > 0) {
                     line[llen] = '\0';
-                    burn_log_line(id, state, parse_progress, line);
+                    burn_log_line(id, state, parse_progress, total_bytes, line);
                     llen = 0;
                 }
                 continue;
             }
             if (ch == '\n') {
                 line[llen] = '\0';
-                burn_log_line(id, state, parse_progress, line);
+                burn_log_line(id, state, parse_progress, total_bytes, line);
                 llen = 0;
             } else if (llen + 1 < sizeof(line)) {
                 line[llen++] = ch;
             } else {
                 line[llen] = '\0';
-                burn_log_line(id, state, parse_progress, line);
+                burn_log_line(id, state, parse_progress, total_bytes, line);
                 llen = 0;
             }
         }
     }
     if (llen > 0) {
         line[llen] = '\0';
-        burn_log_line(id, state, parse_progress, line);
+        burn_log_line(id, state, parse_progress, total_bytes, line);
     }
     close(pipefd[0]);
     int status = 0;
@@ -1889,7 +2089,7 @@ static int burn_run_cmd(char *const argv[], const char *state, int parse_progres
 static gpointer burn_job_thread(gpointer data)
 {
     (void)data;
-    char mode[16], device[128], write_mode[16], erase_mode[16];
+    char mode[16], device[128], write_mode[16], erase_mode[16], target_type[16];
     char pathbuf[PATH_MAX], label[64];
     int speed, dummy, eject;
     char id[48];
@@ -1900,6 +2100,7 @@ static gpointer burn_job_thread(gpointer data)
     g_strlcpy(device, g_burn.device ? g_burn.device : "", sizeof(device));
     g_strlcpy(write_mode, g_burn.write_mode, sizeof(write_mode));
     g_strlcpy(erase_mode, g_burn.erase_mode, sizeof(erase_mode));
+    g_strlcpy(target_type, g_burn.target_type, sizeof(target_type));
     g_strlcpy(pathbuf, g_burn.path ? g_burn.path : "", sizeof(pathbuf));
     g_strlcpy(label, g_burn.label ? g_burn.label : "OK_DE_DATA", sizeof(label));
     speed = g_burn.speed;
@@ -1928,7 +2129,7 @@ static gpointer burn_job_thread(gpointer data)
                 gen, (char *)"-quiet", (char *)"-J", (char *)"-R",
                 (char *)"-V", label, (char *)"-o", temp_iso, pathbuf, NULL
             };
-            rc = burn_run_cmd(argv, "generating", 0);
+            rc = burn_run_cmd(argv, "generating", 0, 0);
             g_free(gen);
             if (rc == -2) canceled = 1;
             else if (rc != 0) {
@@ -1962,7 +2163,7 @@ static gpointer burn_job_thread(gpointer data)
             snprintf(blankarg, sizeof(blankarg), "blank=%s", erase_mode[0] ? erase_mode : "fast");
             burn_emit_state("erasing", 0, "正在擦除可重写光盘...");
             char *argv[] = { wodim, devarg, (char *)"-v", blankarg, NULL };
-            rc = burn_run_cmd(argv, "erasing", 0);
+            rc = burn_run_cmd(argv, "erasing", 0, 0);
             g_free(wodim);
             if (rc == -2) canceled = 1;
             else if (rc != 0) {
@@ -1975,39 +2176,69 @@ static gpointer burn_job_thread(gpointer data)
         }
     } else if (!canceled && rc == 0) {
         if (burn_is_canceled()) canceled = 1;
-        char *wodim = burn_find_program("wodim");
-        if (!wodim) {
-            snprintf(failmsg, sizeof(failmsg), "未找到 wodim，请安装 cdrkit");
-            rc = 127;
-        } else {
-            const char *iso = (strcmp(mode, "folder") == 0) ? temp_iso : pathbuf;
-            char *argv[16];
-            int ac = 0;
-            char devarg[160], speedarg[32];
-            snprintf(devarg, sizeof(devarg), "dev=%s", device);
-            argv[ac++] = wodim;
-            argv[ac++] = devarg;
-            argv[ac++] = (char *)"-v";
-            if (speed > 0) {
-                snprintf(speedarg, sizeof(speedarg), "speed=%d", speed);
-                argv[ac++] = speedarg;
+        const char *iso = (strcmp(mode, "folder") == 0) ? temp_iso : pathbuf;
+        if (strcmp(target_type, "usb") == 0) {
+            char *dd = burn_find_program("dd");
+            if (!dd) {
+                snprintf(failmsg, sizeof(failmsg), "未找到 dd，请安装 coreutils");
+                rc = 127;
+            } else {
+                long long total = 0;
+                struct stat ist;
+                if (iso && stat(iso, &ist) == 0) total = (long long)ist.st_size;
+                char ifarg[PATH_MAX + 8], ofarg[PATH_MAX + 8];
+                snprintf(ifarg, sizeof(ifarg), "if=%s", iso ? iso : "");
+                snprintf(ofarg, sizeof(ofarg), "of=%s", device);
+                char *argv[] = {
+                    dd, ifarg, ofarg, (char *)"bs=4M",
+                    (char *)"status=progress", (char *)"conv=fsync", NULL
+                };
+                burn_emit_state("burning", 0, "正在写入 U 盘...");
+                rc = burn_run_cmd(argv, "burning", 1, total);
+                g_free(dd);
+                if (rc == -2) canceled = 1;
+                else if (rc != 0) {
+                    char last[512];
+                    pthread_mutex_lock(&g_burn_mu);
+                    g_strlcpy(last, g_burn.last_message, sizeof(last));
+                    pthread_mutex_unlock(&g_burn_mu);
+                    snprintf(failmsg, sizeof(failmsg), "写入 U 盘失败%s%s", last[0] ? "：" : "", last);
+                }
             }
-            if (strcmp(write_mode, "dao") == 0) argv[ac++] = (char *)"-dao";
-            else if (strcmp(write_mode, "tao") == 0) argv[ac++] = (char *)"-tao";
-            if (dummy) argv[ac++] = (char *)"-dummy";
-            if (eject) argv[ac++] = (char *)"-eject";
-            argv[ac++] = (char *)iso;
-            argv[ac] = NULL;
-            burn_emit_state("burning", 0, dummy ? "正在模拟刻录..." : "正在写入光盘...");
-            rc = burn_run_cmd(argv, "burning", 1);
-            g_free(wodim);
-            if (rc == -2) canceled = 1;
-            else if (rc != 0) {
-                char last[512];
-                pthread_mutex_lock(&g_burn_mu);
-                g_strlcpy(last, g_burn.last_message, sizeof(last));
-                pthread_mutex_unlock(&g_burn_mu);
-                snprintf(failmsg, sizeof(failmsg), "刻录失败%s%s", last[0] ? "：" : "", last);
+        } else {
+            char *wodim = burn_find_program("wodim");
+            if (!wodim) {
+                snprintf(failmsg, sizeof(failmsg), "未找到 wodim，请安装 cdrkit");
+                rc = 127;
+            } else {
+                char *argv[16];
+                int ac = 0;
+                char devarg[160], speedarg[32];
+                snprintf(devarg, sizeof(devarg), "dev=%s", device);
+                argv[ac++] = wodim;
+                argv[ac++] = devarg;
+                argv[ac++] = (char *)"-v";
+                if (speed > 0) {
+                    snprintf(speedarg, sizeof(speedarg), "speed=%d", speed);
+                    argv[ac++] = speedarg;
+                }
+                if (strcmp(write_mode, "dao") == 0) argv[ac++] = (char *)"-dao";
+                else if (strcmp(write_mode, "tao") == 0) argv[ac++] = (char *)"-tao";
+                if (dummy) argv[ac++] = (char *)"-dummy";
+                if (eject) argv[ac++] = (char *)"-eject";
+                argv[ac++] = (char *)iso;
+                argv[ac] = NULL;
+                burn_emit_state("burning", 0, dummy ? "正在模拟刻录..." : "正在写入光盘...");
+                rc = burn_run_cmd(argv, "burning", 1, 0);
+                g_free(wodim);
+                if (rc == -2) canceled = 1;
+                else if (rc != 0) {
+                    char last[512];
+                    pthread_mutex_lock(&g_burn_mu);
+                    g_strlcpy(last, g_burn.last_message, sizeof(last));
+                    pthread_mutex_unlock(&g_burn_mu);
+                    snprintf(failmsg, sizeof(failmsg), "刻录失败%s%s", last[0] ? "：" : "", last);
+                }
             }
         }
     }
@@ -2022,6 +2253,7 @@ static gpointer burn_job_thread(gpointer data)
     if (canceled) final_msg = "已取消";
     else if (rc == 0) {
         if (strcmp(mode, "erase") == 0) final_msg = dummy ? "模拟擦除完成" : "光盘擦除完成";
+        else if (strcmp(target_type, "usb") == 0) final_msg = "U 盘写入完成";
         else final_msg = dummy ? "模拟刻录完成（未写入激光）" : "刻录完成";
     } else final_msg = failmsg[0] ? failmsg : "操作失败";
 
@@ -2062,6 +2294,47 @@ static int burn_validate_device(json_object *params, char **err_code, char **err
     return 1;
 }
 
+static int burn_validate_usb(json_object *params, char **err_code, char **err_msg)
+{
+    const char *device = param_str(params, "device");
+    if (!device || !*device) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "无效的 USB 设备");
+        return 0;
+    }
+    const char *testimg = burn_test_usb_image();
+    if (testimg && strcmp(device, testimg) == 0) {
+        struct stat st;
+        if (stat(device, &st) != 0 || !S_ISREG(st.st_mode)) {
+            set_error(err_code, err_msg, "NO_DEVICE", "测试 U 盘镜像不存在");
+            return 0;
+        }
+        return 1;
+    }
+    if (!burn_device_name_sd_ok(device)) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "无效的 USB 设备");
+        return 0;
+    }
+    struct stat st;
+    if (stat(device, &st) != 0 || !S_ISBLK(st.st_mode)) {
+        set_error(err_code, err_msg, "NO_DEVICE", "USB 设备不存在");
+        return 0;
+    }
+    const char *name = device + 5;
+    if (!burn_usb_block(name)) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "不是 USB 可移动设备");
+        return 0;
+    }
+    if (burn_block_readonly(name)) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "U 盘为只读，无法写入");
+        return 0;
+    }
+    if (burn_device_mounted_tree(device)) {
+        set_error(err_code, err_msg, "BUSY", "U 盘已挂载，请先卸载所有分区");
+        return 0;
+    }
+    return 1;
+}
+
 static void burn_sanitize_label(const char *src, const char *fallback, char *dst, size_t dstsz)
 {
     if (!src || !*src) src = fallback ? fallback : "";
@@ -2078,7 +2351,17 @@ static void burn_sanitize_label(const char *src, const char *fallback, char *dst
 
 static json_object *burn_start(json_object *params, char **err_code, char **err_msg)
 {
-    if (!burn_validate_device(params, err_code, err_msg)) return NULL;
+    const char *tt = param_str(params, "targetType");
+    if (!tt || !*tt) tt = "optical";
+    int is_usb = strcmp(tt, "usb") == 0;
+    if (is_usb) {
+        if (!burn_validate_usb(params, err_code, err_msg)) return NULL;
+    } else if (strcmp(tt, "optical") == 0) {
+        if (!burn_validate_device(params, err_code, err_msg)) return NULL;
+    } else {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "无效的目标类型");
+        return NULL;
+    }
     const char *mode = param_str(params, "mode");
     if (!mode || !*mode) mode = "iso";
     if (strcmp(mode, "iso") != 0 && strcmp(mode, "folder") != 0) {
@@ -2114,8 +2397,9 @@ static json_object *burn_start(json_object *params, char **err_code, char **err_
     }
     int speed = param_int(params, "speed", 0);
     if (speed < 0 || speed > 64) speed = 0;
+    if (is_usb) speed = 0;
     const char *wm = param_str(params, "writeMode");
-    if (!wm || (strcmp(wm, "dao") != 0 && strcmp(wm, "tao") != 0)) wm = "auto";
+    if (is_usb || !wm || (strcmp(wm, "dao") != 0 && strcmp(wm, "tao") != 0)) wm = "auto";
     const char *label_param = param_str(params, "label");
     char *base = g_path_get_basename(path);
     char label[64];
@@ -2140,8 +2424,10 @@ static json_object *burn_start(json_object *params, char **err_code, char **err_
     g_free(g_burn.label); g_burn.label = g_strdup(label);
     g_burn.speed = speed;
     g_strlcpy(g_burn.write_mode, wm, sizeof(g_burn.write_mode));
-    g_burn.dummy = param_bool(params, "dummy", FALSE);
-    g_burn.eject = param_bool(params, "eject", FALSE);
+    g_strlcpy(g_burn.target_type, tt, sizeof(g_burn.target_type));
+    g_burn.dummy = is_usb ? 0 : param_bool(params, "dummy", FALSE);
+    g_burn.eject = is_usb ? 0 : param_bool(params, "eject", FALSE);
+    g_burn.total_bytes = 0;
     g_burn.erase_mode[0] = '\0';
     g_burn.percent = 0;
     g_strlcpy(g_burn.state, "starting", sizeof(g_burn.state));
@@ -2175,6 +2461,7 @@ static json_object *burn_erase(json_object *params, char **err_code, char **err_
     g_burn.seq++;
     snprintf(g_burn.job_id, sizeof(g_burn.job_id), "burn-%lu-%ld", g_burn.seq, (long)time(NULL));
     g_strlcpy(g_burn.mode, "erase", sizeof(g_burn.mode));
+    g_strlcpy(g_burn.target_type, "optical", sizeof(g_burn.target_type));
     g_free(g_burn.path); g_burn.path = NULL;
     g_free(g_burn.device); g_burn.device = g_strdup(device);
     g_free(g_burn.label); g_burn.label = NULL;
@@ -2219,6 +2506,7 @@ static json_object *burn_status(void)
     json_object_object_add(res, "state", json_object_new_string(g_burn.state));
     json_object_object_add(res, "percent", json_object_new_int(g_burn.percent));
     json_object_object_add(res, "message", json_object_new_string(g_burn.last_message));
+    json_object_object_add(res, "targetType", json_object_new_string(g_burn.target_type));
     pthread_mutex_unlock(&g_burn_mu);
     return res;
 }

@@ -15,7 +15,13 @@
   .device-item { border: 1px solid #c9c5bc; background: #fff; padding: 7px 8px; margin-bottom: 5px; cursor: pointer; border-radius: 2px; }
   .device-item:hover { background: #eef4fb; border-color: #8fb6dc; }
   .device-item.selected { background: #d5e6f7; border-color: #2f6fb3; box-shadow: inset 2px 0 0 #2f6fb3; }
-  .device-name { font-weight: bold; color: #1b3f66; }
+  .device-item.usb-item { border-left: 3px solid #c98a2b; }
+  .device-item.usb-item.selected { border-left-color: #2f6fb3; }
+  .device-group-label { font-size: 11px; font-weight: bold; color: #6b665c; margin: 7px 2px 4px 2px; }
+  .device-group-label:first-child { margin-top: 0; }
+  .device-status.readonly { background: #f5d4cf; color: #8e2a20; }
+  .device-status.usb-ready { background: #f6e5c7; color: #7a5010; }
+  .device-name { font-weight: bold; color: #1b3f66; word-break: break-all; }
   .device-model { font-size: 12px; color: #555; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .device-status { display: inline-block; margin-top: 4px; font-size: 11px; padding: 1px 5px; border-radius: 2px; background: #e8e6df; color: #555; }
   .device-status.ready { background: #dcefdc; color: #286b32; }
@@ -32,6 +38,7 @@
   .opt-row .app-select, .opt-row .app-input { flex: 1 1 auto; min-width: 0; }
   .checks { margin-top: 10px; padding: 7px 8px; background: #f2f0ea; border: 1px solid #d0ccc3; display: flex; flex-direction: column; gap: 5px; }
   .checks label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+  .checks.usb-note { background: #fff2dd; border-color: #e0b56a; color: #7a4a00; display: flex; line-height: 1.5; }
   .action-row { display: flex; align-items: center; gap: 6px; margin-top: 11px; }
   .action-row .spacer { flex: 1 1 auto; }
   .app-btn.big { padding: 6px 16px; font-weight: bold; }
@@ -64,18 +71,18 @@
   </div>
   <div class="window-body" style="padding:0; gap:0;">
     <div class="app-toolbar">
-      <button class="app-btn" id="btn-refresh">刷新光驱</button>
+      <button class="app-btn" id="btn-refresh">刷新设备</button>
       <span class="spacer"></span>
       <span id="tool-hint" class="app-hint"></span>
     </div>
     <div class="burn-body">
       <div class="burn-card burn-devices">
-        <div class="burn-section-title">光盘驱动器</div>
+        <div class="burn-section-title">目标设备</div>
         <div class="device-list" id="device-list"><div class="app-empty">正在检测...</div></div>
-        <div class="device-detail" id="device-detail">未选择光驱</div>
+        <div class="device-detail" id="device-detail">未选择设备</div>
       </div>
       <div class="burn-card burn-options">
-        <div class="burn-section-title">刻录设置</div>
+        <div class="burn-section-title" id="options-title">刻录设置</div>
         <div class="burn-form">
           <div class="source-tabs">
             <label class="radio"><input type="radio" name="source-mode" value="iso" checked> ISO 镜像</label>
@@ -88,7 +95,7 @@
           </div>
           <div class="app-hint" id="source-info">支持 ISO / IMG 镜像；也可直接输入完整路径。</div>
           <div class="opt-grid">
-            <div class="opt-row"><label for="speed">刻录速度</label>
+            <div class="opt-row" id="speed-row"><label for="speed">刻录速度</label>
               <select class="app-select" id="speed">
                 <option value="0">自动（推荐）</option>
                 <option value="2">2x</option>
@@ -99,7 +106,7 @@
                 <option value="48">48x</option>
               </select>
             </div>
-            <div class="opt-row"><label for="write-mode">写入模式</label>
+            <div class="opt-row" id="write-mode-row"><label for="write-mode">写入模式</label>
               <select class="app-select" id="write-mode">
                 <option value="auto">自动（推荐）</option>
                 <option value="dao">DAO / SAO</option>
@@ -107,13 +114,16 @@
               </select>
             </div>
             <div class="opt-row" id="label-row" style="display:none; grid-column: 1 / span 2;">
-              <label for="volume-label">光盘卷标</label>
+              <label for="volume-label" id="volume-label-text">光盘卷标</label>
               <input class="app-input" id="volume-label" maxlength="32" placeholder="默认使用文件夹名，最多 32 字符">
             </div>
           </div>
-          <div class="checks">
+          <div class="checks" id="checks-optical">
             <label><input type="checkbox" id="opt-dummy"> 模拟刻录（不开启激光，仅测试写入流程）</label>
             <label><input type="checkbox" id="opt-eject" checked> 刻录完成后弹出光盘</label>
+          </div>
+          <div class="checks usb-note" id="usb-warning" style="display:none;">
+            写入 U 盘会彻底覆盖整个设备及所有分区，原有数据不可恢复。请先备份重要数据，并卸载该设备的所有分区。
           </div>
           <div class="action-row">
             <button class="app-btn primary big" id="btn-burn">开始刻录</button>
