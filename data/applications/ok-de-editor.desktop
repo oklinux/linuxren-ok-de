@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=文本编辑器
+Name[en]=Text Editor
+Comment=编辑纯文本文件
+Exec=ok-de-editor %F
+Icon=accessories-text-editor
+Terminal=false
+MimeType=text/plain;
+Categories=Utility;TextEditor;

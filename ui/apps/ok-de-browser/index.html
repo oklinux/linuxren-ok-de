@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de 浏览器</title>
+<link rel="stylesheet" href="common/okde.css">
+<link rel="stylesheet" href="common/apps.css">
+<style>
+  #browser-wrap { padding: 0; gap: 0; }
+  .browser-bar { flex: 0 0 auto; display: flex; align-items: center; gap: 4px; padding: 5px 6px; background: #e8e6df; border-bottom: 1px solid #c2bfb6; }
+  .browser-bar .nav-btn { min-width: 30px; padding: 4px 6px; font-weight: bold; }
+  .browser-bar .nav-btn[disabled] { opacity: 0.45; cursor: default; }
+  #addr { flex: 1 1 auto; min-width: 0; font-size: 13px; }
+  #browser-frame { flex: 1 1 auto; width: 100%; height: 100%; border: 0; background: #fff; }
+  .browser-status { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; padding: 3px 8px; background: #f2f0ea; border-top: 1px solid #c9c5bc; font-size: 11px; color: #555; min-height: 18px; }
+  .browser-status .spacer { flex: 1 1 auto; }
+  .browser-body { flex: 1 1 auto; display: flex; min-height: 0; overflow: hidden; }
+  #browser-frame-wrap { flex: 1 1 auto; display: flex; min-width: 0; background: #fff; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title">浏览器</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body" id="browser-wrap">
+    <div class="browser-bar">
+      <button class="app-btn nav-btn" id="btn-back" title="后退" disabled>◀</button>
+      <button class="app-btn nav-btn" id="btn-forward" title="前进" disabled>▶</button>
+      <button class="app-btn nav-btn" id="btn-reload" title="刷新">↻</button>
+      <button class="app-btn nav-btn" id="btn-home" title="起始页">⌂</button>
+      <input id="addr" class="app-input" placeholder="输入网址或搜索关键词，回车访问" spellcheck="false" autocomplete="off">
+      <button class="app-btn primary" id="btn-go">访问</button>
+    </div>
+    <div class="browser-body">
+      <div id="browser-frame-wrap">
+        <iframe id="browser-frame" src="start.html" title="网页内容"></iframe>
+      </div>
+    </div>
+    <div class="browser-status">
+      <span id="status-text">就绪</span>
+      <span class="spacer"></span>
+      <span>仅允许 http / https 页面；本地文件访问已禁止</span>
+    </div>
+  </div>
+</div>
+<script src="common/okde.js"></script>
+<script src="browser.js"></script>
+</body>
+</html>

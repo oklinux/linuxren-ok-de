@@ -43,6 +43,18 @@ json_object *json_object_new_string(const char *s)
     if (j) j->u.str = strdup(s ? s : "");
     return j;
 }
+json_object *json_object_new_string_len(const char *s, int len)
+{
+    json_object *j = node_new(json_type_string);
+    if (j) {
+        size_t n = len > 0 && s ? (size_t)len : 0;
+        j->u.str = malloc(n + 1);
+        if (!j->u.str) { free(j); return NULL; }
+        if (n) memcpy(j->u.str, s, n);
+        j->u.str[n] = '\0';
+    }
+    return j;
+}
 json_object *json_object_new_int(int v)
 {
     json_object *j = node_new(json_type_int);
@@ -112,6 +124,12 @@ int json_object_is_type(const json_object *obj, enum json_type type)
 {
     if (!obj) return type == json_type_null;
     return obj->type == type;
+}
+
+int json_object_get_string_len(json_object *obj)
+{
+    if (!obj || obj->type != json_type_string || !obj->u.str) return 0;
+    return (int)strlen(obj->u.str);
 }
 
 const char *json_object_get_string(json_object *obj)

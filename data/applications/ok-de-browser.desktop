@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=浏览器
+Name[en]=Browser
+Comment=浏览网页
+Exec=ok-de-browser %U
+Icon=web-browser
+Terminal=false
+MimeType=x-scheme-handler/http;x-scheme-handler/https;text/html;
+Categories=Network;WebBrowser;

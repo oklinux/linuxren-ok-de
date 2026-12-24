@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de 计算器</title>
+<link rel="stylesheet" href="common/okde.css">
+<link rel="stylesheet" href="common/apps.css">
+<style>
+  #calc-wrap { padding: 8px 10px; gap: 6px; }
+  #expr { height: 28px; text-align: right; font-family: var(--mono); font-size: 14px; color: #555;
+    background: #f5f4ef; border: 1px solid #c2bfb6; padding: 4px 8px; overflow: hidden; white-space: nowrap; }
+  #display { height: 58px; text-align: right; font-family: var(--mono); font-size: 30px; font-weight: bold;
+    color: #132c45; background: #fff; border: 1px solid #8d8a82; padding: 6px 10px; overflow: hidden; white-space: nowrap; }
+  #keys { flex: 1 1 auto; display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
+  .key { border: 1px solid #8b887f; border-top-color: #fff; border-left-color: #fff; border-radius: 2px;
+    background: linear-gradient(#faf9f5, #dedbd4); font-size: 16px; cursor: pointer; color: #222; }
+  .key:hover { background: linear-gradient(#fff, #e6eef8); border-color: #6d9dcf; }
+  .key:active { background: #cfd8e4; }
+  .key.op { background: linear-gradient(#e3ecf8, #c5d8ef); color: #163e68; font-weight: bold; }
+  .key.eq { background: linear-gradient(#4f94d8, #2f6fb3); color: #fff; border-color: #1d5fa6; font-weight: bold; }
+  .key.danger { background: linear-gradient(#efb2aa, #d3776c); color: #4d110c; }
+  .key.wide { grid-column: span 2; }
+  #history { max-height: 90px; overflow: auto; background: #fff; border: 1px solid #c9c5bc; font-size: 12px; }
+  #history .hitem { padding: 3px 7px; border-bottom: 1px solid #eeece6; cursor: pointer; }
+  #history .hitem:hover { background: #eef4fb; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title">计算器</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body" id="calc-wrap">
+    <div id="expr"></div>
+    <div id="display">0</div>
+    <div id="keys">
+      <button class="key danger" data-k="C">C</button>
+      <button class="key" data-k="(">(</button>
+      <button class="key" data-k=")">)</button>
+      <button class="key op" data-k="÷">÷</button>
+      <button class="key" data-k="7">7</button>
+      <button class="key" data-k="8">8</button>
+      <button class="key" data-k="9">9</button>
+      <button class="key op" data-k="×">×</button>
+      <button class="key" data-k="4">4</button>
+      <button class="key" data-k="5">5</button>
+      <button class="key" data-k="6">6</button>
+      <button class="key op" data-k="-">−</button>
+      <button class="key" data-k="1">1</button>
+      <button class="key" data-k="2">2</button>
+      <button class="key" data-k="3">3</button>
+      <button class="key op" data-k="+">+</button>
+      <button class="key" data-k="0">0</button>
+      <button class="key" data-k=".">.</button>
+      <button class="key" data-k="back">⌫</button>
+      <button class="key eq" data-k="=">=</button>
+    </div>
+    <div class="app-hint">历史记录（最近 20 条，点击可回填）</div>
+    <div id="history"></div>
+  </div>
+</div>
+<script src="common/okde.js"></script>
+<script src="calculator.js"></script>
+</body>
+</html>

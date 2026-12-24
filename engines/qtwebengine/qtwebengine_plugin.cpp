@@ -114,13 +114,23 @@ QString loadQWebChannelJs()
 class OkdeWebPage : public QWebEnginePage
 {
 public:
-    explicit OkdeWebPage(QObject *parent = nullptr) : QWebEnginePage(parent) {}
+    explicit OkdeWebPage(QObject *parent = nullptr, bool browser = false)
+        : QWebEnginePage(parent), m_browser(browser) {}
 
 protected:
     bool acceptNavigationRequest(const QUrl &url, NavigationType type, bool isMainFrame) override
     {
         (void)type;
-        if (!isMainFrame) return true;
+        if (!isMainFrame) {
+            if (url.scheme() == QStringLiteral("about") || url.scheme() == QStringLiteral("qrc"))
+                return true;
+            if (m_browser &&
+                (url.scheme() == QStringLiteral("http") || url.scheme() == QStringLiteral("https")))
+                return true;
+            if (url.isLocalFile() && pathUnderUiDir(url.toLocalFile()))
+                return true;
+            return false;
+        }
         if (url.scheme() == QStringLiteral("about") || url.scheme() == QStringLiteral("qrc"))
             return true;
         if (url.isLocalFile()) {
@@ -132,6 +142,9 @@ protected:
         qWarning("ok-de-engine: blocked navigation scheme %s", qPrintable(url.scheme()));
         return false;
     }
+
+private:
+    bool m_browser;
 };
 
 class OkdeBridge : public QObject
@@ -248,6 +261,18 @@ QString surfaceTitle(const char *kind)
     if (strcmp(kind, "terminal") == 0) return QStringLiteral("ok-de Terminal");
     if (strcmp(kind, "panel") == 0) return QStringLiteral("ok-de Panel");
     if (strcmp(kind, "desktop") == 0) return QStringLiteral("ok-de Desktop");
+    if (strcmp(kind, "ok-de-settings") == 0) return QStringLiteral("ok-de 设置中心");
+    if (strcmp(kind, "ok-de-calculator") == 0) return QStringLiteral("ok-de 计算器");
+    if (strcmp(kind, "ok-de-editor") == 0) return QStringLiteral("ok-de 文本编辑器");
+    if (strcmp(kind, "ok-de-calendar") == 0) return QStringLiteral("ok-de 日历");
+    if (strcmp(kind, "ok-de-browser") == 0) return QStringLiteral("ok-de 浏览器");
+    if (strcmp(kind, "ok-de-video") == 0) return QStringLiteral("ok-de 视频播放器");
+    if (strcmp(kind, "ok-de-music") == 0) return QStringLiteral("ok-de 音乐播放器");
+    if (strcmp(kind, "ok-de-mail") == 0) return QStringLiteral("ok-de 邮件");
+    if (strcmp(kind, "ok-de-games-doudizhu") == 0) return QStringLiteral("ok-de 斗地主");
+    if (strcmp(kind, "ok-de-games-shark") == 0) return QStringLiteral("ok-de 大鲨鱼");
+    if (strcmp(kind, "ok-de-games-house") == 0) return QStringLiteral("ok-de 拆房子");
+    if (kind && *kind) return QString::fromUtf8(kind);
     return QStringLiteral("ok-de");
 }
 
@@ -318,13 +343,14 @@ uint32_t createSurfaceImpl(const char *kind,
         window->setAttribute(Qt::WA_TranslucentBackground, true);
 
     QWebEngineView *view = new QWebEngineView(window);
-    OkdeWebPage *page = new OkdeWebPage(view);
+    const bool isBrowser = (s->kind == QStringLiteral("ok-de-browser"));
+    OkdeWebPage *page = new OkdeWebPage(view, isBrowser);
     view->setPage(page);
 
     QWebEngineSettings *settings = page->settings();
     settings->setAttribute(QWebEngineSettings::JavascriptEnabled, true);
     settings->setAttribute(QWebEngineSettings::LocalContentCanAccessFileUrls, true);
-    settings->setAttribute(QWebEngineSettings::LocalContentCanAccessRemoteUrls, false);
+    settings->setAttribute(QWebEngineSettings::LocalContentCanAccessRemoteUrls, isBrowser);
     settings->setAttribute(QWebEngineSettings::JavascriptCanOpenWindows, false);
     settings->setAttribute(QWebEngineSettings::LinksIncludedInFocusChain, true);
 

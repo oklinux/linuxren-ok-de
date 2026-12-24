@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=拆房子
+Name[en]=House Breaker
+Comment=拆除方块小游戏
+Exec=ok-de-games-house
+Icon=applications-games
+Terminal=false
+Categories=Game;ArcadeGame;

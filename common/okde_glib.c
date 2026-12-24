@@ -256,8 +256,33 @@ const char *g_get_user_data_dir(void)
 
 const char *const *g_get_system_data_dirs(void)
 {
-    static const char *dirs[] = { "/usr/local/share", "/usr/share", NULL };
-    return dirs;
+    static char **dirs = NULL;
+    if (dirs) return (const char *const *)dirs;
+    const char *env = getenv("XDG_DATA_DIRS");
+    const char *spec = (env && *env) ? env : "/usr/local/share:/usr/share";
+    int count = 1;
+    for (const char *p = spec; *p; p++) if (*p == ':') count++;
+    dirs = calloc((size_t)count + 1, sizeof(char *));
+    if (!dirs) return NULL;
+    int n = 0;
+    const char *start = spec;
+    for (const char *p = spec; ; p++) {
+        if (*p == ':' || *p == '\0') {
+            if (p > start) {
+                size_t len = (size_t)(p - start);
+                char *item = malloc(len + 1);
+                if (item) {
+                    memcpy(item, start, len);
+                    item[len] = '\0';
+                    dirs[n++] = item;
+                }
+            }
+            if (*p == '\0') break;
+            start = p + 1;
+        }
+    }
+    dirs[n] = NULL;
+    return (const char *const *)dirs;
 }
 
 void g_set_error(GError **err, int domain, int code, const char *format, ...)

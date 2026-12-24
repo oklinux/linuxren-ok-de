@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de 音乐播放器</title>
+<link rel="stylesheet" href="common/okde.css">
+<link rel="stylesheet" href="common/apps.css">
+<style>
+  #music-body { flex: 1 1 auto; display: flex; min-height: 0; overflow: hidden; }
+  #playlist-pane { flex: 0 0 250px; border-right: 1px solid #aaa69d; display: flex; flex-direction: column; background: #efede7; }
+  #playlist-head { padding: 6px 8px; font-weight: bold; color: #1f4f86; border-bottom: 1px solid #c9c5bc; background: #e7e4dc; display: flex; justify-content: space-between; }
+  #playlist { flex: 1 1 auto; overflow: auto; background: #fff; }
+  .track { display: flex; align-items: center; gap: 5px; padding: 5px 7px; border-bottom: 1px solid #eeece6; cursor: pointer; }
+  .track:hover { background: #eef4fb; }
+  .track.active { background: #b9d4ee; font-weight: bold; }
+  .track .idx { flex: 0 0 20px; color: #777; font-size: 11px; text-align: right; }
+  .track .tname { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+  .track .tx { flex: 0 0 18px; text-align: center; color: #888; border-radius: 2px; }
+  .track .tx:hover { background: #c0392b; color: #fff; }
+  #player-pane { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: linear-gradient(#2a5f91, #163d63); color: #fff; padding: 16px; gap: 12px; }
+  #disc { width: 148px; height: 148px; border-radius: 50%; background: radial-gradient(circle at 50% 50%, #23303e 0 17%, #8fb3d4 18% 20%, #24384c 21% 65%, #4f7497 66% 70%, #1c2b3a 71%);
+    box-shadow: 0 6px 18px rgba(0,0,0,.35), inset 0 0 0 5px rgba(255,255,255,.06); display: flex; align-items: center; justify-content: center; font-size: 12px; color: #cfe3f5; }
+  #disc.playing { animation: spin 5s linear infinite; }
+  @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  #now-title { font-size: 17px; font-weight: bold; text-align: center; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #now-path { font-size: 11px; color: #b8d2e9; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #seek-row { width: 100%; display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 12px; }
+  #seek { flex: 1 1 auto; }
+  #buttons { display: flex; align-items: center; gap: 8px; }
+  #buttons .app-btn { min-width: 58px; background: linear-gradient(#3b76ad, #245784); border-color: #5b98d0; border-top-color: #8ec1ee; border-left-color: #8ec1ee; color: #fff; }
+  #play-btn { min-width: 78px !important; font-weight: bold; }
+  #extra-row { display: flex; gap: 10px; align-items: center; font-size: 12px; color: #dceaf6; }
+  #extra-row label { color: #dceaf6; display: flex; align-items: center; gap: 3px; cursor: pointer; }
+  #overlay { position: absolute; left: 0; top: 0; right: 0; bottom: 0; background: rgba(0,0,0,.35); display: none;
+    align-items: center; justify-content: center; z-index: 30; }
+  #dialog { width: 540px; max-width: 90%; height: 390px; background: var(--window-fg, #f4f3ef); border: 1px solid #5e5c56;
+    box-shadow: 3px 3px 0 rgba(0,0,0,.35); display: flex; flex-direction: column; }
+  #dialog .window-body { padding: 8px; }
+  #dialog-list { flex: 1 1 auto; overflow: auto; background: #fff; border: 1px solid #9a968d; }
+  #dialog-list .ditem { padding: 4px 8px; border-bottom: 1px solid #eeece6; cursor: pointer; }
+  #dialog-list .ditem:hover { background: #eef4fb; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title" id="win-title">音乐播放器</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body" style="padding:0; gap:0;">
+    <div class="app-toolbar">
+      <button class="app-btn" id="btn-add-files">添加文件</button>
+      <button class="app-btn" id="btn-add-folder">添加文件夹</button>
+      <button class="app-btn" id="btn-open-m3u">打开 M3U</button>
+      <button class="app-btn" id="btn-save-m3u">保存 M3U</button>
+      <span class="spacer"></span>
+      <span id="status" class="app-hint">支持 HTML5 可解码的本地音频</span>
+    </div>
+    <div id="music-body">
+      <div id="playlist-pane">
+        <div id="playlist-head"><span>播放列表</span><span id="track-count">0 首</span></div>
+        <div id="playlist"></div>
+      </div>
+      <div id="player-pane">
+        <div id="disc">ok</div>
+        <div id="now-title">还没有选择音乐</div>
+        <div id="now-path"></div>
+        <div id="seek-row">
+          <span id="cur-time">0:00</span>
+          <input id="seek" type="range" min="0" max="1000" value="0">
+          <span id="dur-time">0:00</span>
+        </div>
+        <div id="buttons">
+          <button class="app-btn" id="prev-btn" title="上一首">⏮</button>
+          <button class="app-btn" id="play-btn">播放</button>
+          <button class="app-btn" id="next-btn" title="下一首">⏭</button>
+        </div>
+        <div id="extra-row">
+          <label><input type="checkbox" id="repeat-one"> 单曲循环</label>
+          <label><input type="checkbox" id="shuffle"> 随机播放</label>
+          <label>音量 <input id="volume" type="range" min="0" max="100" value="80" style="width:100px;"></label>
+        </div>
+        <audio id="audio" preload="metadata"></audio>
+      </div>
+    </div>
+  </div>
+  <div id="overlay">
+    <div id="dialog">
+      <div class="titlebar"><span class="title" id="dialog-title">添加音乐</span>
+        <span class="win-btns"><button class="win-btn close" id="dialog-close">×</button></span></div>
+      <div class="window-body">
+        <div class="app-row" style="margin-bottom:4px;">
+          <button class="app-btn" id="dialog-up">上一级</button>
+          <button class="app-btn" id="dialog-home">主目录</button>
+          <input class="app-input" id="dialog-path" type="text">
+          <button class="app-btn" id="dialog-go">转到</button>
+        </div>
+        <div id="dialog-list"></div>
+        <div class="app-row" style="margin-top:6px; margin-bottom:0;">
+          <button class="app-btn primary" id="dialog-add-dir" style="display:none;">添加当前文件夹全部音乐</button>
+          <span class="app-hint" id="dialog-hint" style="flex:1;"></span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="common/okde.js"></script>
+<script src="common/media.js"></script>
+<script src="music.js"></script>
+</body>
+</html>

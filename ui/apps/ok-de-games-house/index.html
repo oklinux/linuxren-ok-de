@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de 拆房子</title>
+<link rel="stylesheet" href="common/okde.css">
+<link rel="stylesheet" href="common/apps.css">
+<style>
+  #stage { position: relative; flex: 1 1 auto; overflow: hidden; background: #7fc6ef; min-height: 0; }
+  #game { display: block; width: 100%; height: 100%; cursor: crosshair; }
+  #hud { position: absolute; left: 8px; top: 8px; right: 8px; display: flex; gap: 16px; align-items: center;
+    color: #183c58; font-size: 13px; font-weight: bold; pointer-events: none; }
+  #hud .spacer { flex: 1 1 auto; }
+  #hud b { color: #a32a1c; }
+  #overlay { position: absolute; left: 0; top: 0; right: 0; bottom: 0; display: flex; align-items: center;
+    justify-content: center; background: rgba(0,0,0,.25); z-index: 5; }
+  #panel { background: #f4f3ef; border: 1px solid #5e5c56; padding: 18px 26px; text-align: center;
+    min-width: 280px; max-width: 430px; box-shadow: 4px 4px 0 rgba(0,0,0,.35); }
+  #panel h2 { margin: 0 0 8px; color: #1f4f86; font-size: 20px; }
+  #panel p { margin: 0 0 12px; color: #444; line-height: 1.7; font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title">拆房子</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body" style="padding:0; gap:0;">
+    <div class="app-toolbar">
+      <button class="app-btn" id="restart">重新开始</button>
+      <span class="spacer"></span>
+      <span class="app-hint">按住画布拖动瞄准，松开左键发射；把房子全部拆掉</span>
+    </div>
+    <div id="stage">
+      <canvas id="game"></canvas>
+      <div id="hud">
+        <span>关卡 <b id="level">1</b></span>
+        <span>得分 <b id="score">0</b></span>
+        <span>剩余砖块 <b id="blocks">0</b></span>
+        <span class="spacer"></span>
+        <span>最高关卡 <b id="best">1</b></span>
+      </div>
+      <div id="overlay">
+        <div id="panel">
+          <h2 id="ov-title">拆房子</h2>
+          <p id="ov-text">用炮弹把整座房子拆光。拖动鼠标瞄准，松开左键发射；木质砖块一击即碎，石砖需要多打几次。</p>
+          <button class="app-btn primary" id="start-btn">开始游戏</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="common/okde.js"></script>
+<script src="house.js"></script>
+</body>
+</html>

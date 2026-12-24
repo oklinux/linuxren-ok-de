@@ -19,7 +19,12 @@
     if (!btn.classList.contains("bevel-btn")) return;
     btn.addEventListener("click", function () {
       var kind = btn.getAttribute("data-kind");
-      OKDE.call("shell.requestOpen", { kind: kind }).then(function () {
+      var req = kind === "settings"
+        ? OKDE.call("apps.launch", { id: "ok-de-settings" }).catch(function () {
+            return OKDE.call("shell.requestOpen", { kind: "settings" });
+          })
+        : OKDE.call("shell.requestOpen", { kind: kind });
+      req.then(function () {
         closeLauncher();
       }).catch(function (err) {
         statusEl.textContent = "打开失败: " + OKDE.errorText(err);

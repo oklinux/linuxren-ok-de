@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=日历
+Name[en]=Calendar
+Comment=查看日期与管理事件
+Exec=ok-de-calendar %U
+Icon=office-calendar
+Terminal=false
+Categories=Office;Calendar;

@@ -188,15 +188,31 @@ static json_object *settings_defaults(void)
     json_object *o = json_object_new_object();
     json_object_object_add(o, "theme", json_object_new_string("redflag-classic"));
     json_object_object_add(o, "wallpaper", json_object_new_string(""));
+    json_object *clock = json_object_new_object();
+    json_object_object_add(clock, "format", json_object_new_string("24h"));
+    json_object_object_add(o, "clock", clock);
+    json_object *date = json_object_new_object();
+    json_object_object_add(date, "format", json_object_new_string("YYYY-MM-DD"));
+    json_object_object_add(o, "date", date);
     json_object *panel = json_object_new_object();
     json_object_object_add(panel, "height", json_object_new_int(34));
     json_object_object_add(panel, "position", json_object_new_string("bottom"));
+    json_object_object_add(panel, "showClock", json_object_new_boolean(TRUE));
+    json_object_object_add(panel, "showTasks", json_object_new_boolean(TRUE));
     json_object_object_add(o, "panel", panel);
     json_object *desktop = json_object_new_object();
     json_object_object_add(desktop, "iconSize", json_object_new_int(56));
     json_object_object_add(desktop, "showIcons", json_object_new_boolean(TRUE));
     json_object_object_add(desktop, "iconPositions", json_object_new_object());
     json_object_object_add(o, "desktop", desktop);
+    json_object *defaults = json_object_new_object();
+    json_object_object_add(defaults, "editor", json_object_new_string("ok-de-editor"));
+    json_object_object_add(defaults, "browser", json_object_new_string("ok-de-browser"));
+    json_object_object_add(defaults, "calendar", json_object_new_string("ok-de-calendar"));
+    json_object_object_add(defaults, "video", json_object_new_string("ok-de-video"));
+    json_object_object_add(defaults, "music", json_object_new_string("ok-de-music"));
+    json_object_object_add(defaults, "mail", json_object_new_string("ok-de-mail"));
+    json_object_object_add(o, "defaults", defaults);
     return o;
 }
 
@@ -334,6 +350,50 @@ static gboolean setting_value_valid(const char *key, json_object *value,
         }
         return TRUE;
     }
+    if (strcmp(key, "clock.format") == 0) {
+        if (!json_object_is_type(value, json_type_string)) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "clock.format must be a string");
+            return FALSE;
+        }
+        const char *v = json_object_get_string(value);
+        if (strcmp(v, "24h") != 0 && strcmp(v, "12h") != 0) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "clock.format must be 24h or 12h");
+            return FALSE;
+        }
+        return TRUE;
+    }
+    if (strcmp(key, "date.format") == 0) {
+        if (!json_object_is_type(value, json_type_string)) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "date.format must be a string");
+            return FALSE;
+        }
+        const char *v = json_object_get_string(value);
+        if (strcmp(v, "YYYY-MM-DD") != 0 && strcmp(v, "YYYY/MM/DD") != 0 &&
+            strcmp(v, "MM-DD") != 0) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "unknown date.format");
+            return FALSE;
+        }
+        return TRUE;
+    }
+    if (strcmp(key, "panel.showClock") == 0 || strcmp(key, "panel.showTasks") == 0) {
+        if (!json_object_is_type(value, json_type_boolean)) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "panel switches must be booleans");
+            return FALSE;
+        }
+        return TRUE;
+    }
+    if (g_str_has_prefix(key, "defaults.")) {
+        if (!json_object_is_type(value, json_type_string)) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "default application id must be a string");
+            return FALSE;
+        }
+        const char *v = json_object_get_string(value);
+        if (strlen(v) > 200 || strchr(v, '/') != NULL) {
+            set_error(err_code, err_msg, "INVALID_PARAMS", "invalid default application id");
+            return FALSE;
+        }
+        return TRUE;
+    }
     set_error(err_code, err_msg, "INVALID_PARAMS", "unknown settings key");
     return FALSE;
 }
@@ -349,7 +409,17 @@ static json_object *settings_schema(void)
         {"panel.height", "int", "任务栏高度"},
         {"panel.position", "string", "任务栏位置"},
         {"desktop.iconSize", "int", "桌面图标尺寸"},
-        {"desktop.showIcons", "bool", "显示桌面图标"}
+        {"desktop.showIcons", "bool", "显示桌面图标"},
+        {"panel.showClock", "bool", "显示时钟"},
+        {"panel.showTasks", "bool", "显示任务栏窗口"},
+        {"clock.format", "string", "时间格式"},
+        {"date.format", "string", "日期格式"},
+        {"defaults.editor", "string", "默认文本编辑器"},
+        {"defaults.browser", "string", "默认浏览器"},
+        {"defaults.calendar", "string", "默认日历"},
+        {"defaults.video", "string", "默认视频播放器"},
+        {"defaults.music", "string", "默认音乐播放器"},
+        {"defaults.mail", "string", "默认邮件客户端"}
     };
     json_object *defaults = settings_defaults();
     for (size_t i = 0; i < G_N_ELEMENTS(defs); i++) {
@@ -1016,6 +1086,199 @@ static json_object *files_open(json_object *params, char **err_code, char **err_
     return json_object_new_object();
 }
 
+#define OKDE_TEXT_LIMIT (2 * 1024 * 1024)
+#define OKDE_APPDATA_LIMIT (1024 * 1024)
+
+static json_object *files_read_text(json_object *params, char **err_code, char **err_msg)
+{
+    const char *raw = param_str(params, "path");
+    if (!raw || !*raw) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "path is required");
+        return NULL;
+    }
+    char *path = g_canonicalize_filename(raw, NULL);
+    if (!path_allowed(path)) {
+        set_error(err_code, err_msg, "AUTH_DENIED", "invalid path");
+        g_free(path);
+        return NULL;
+    }
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        set_error(err_code, err_msg, "NOT_FOUND", g_strerror(errno));
+        g_free(path);
+        return NULL;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "not a regular file");
+        g_free(path);
+        return NULL;
+    }
+    if (st.st_size > OKDE_TEXT_LIMIT) {
+        set_error(err_code, err_msg, "TOO_LARGE", "text file exceeds 2 MB limit");
+        g_free(path);
+        return NULL;
+    }
+    char *contents = NULL;
+    gsize len = 0;
+    if (!g_file_get_contents(path, &contents, &len, NULL)) {
+        set_error(err_code, err_msg, "IO_ERROR", "failed to read file");
+        g_free(path);
+        return NULL;
+    }
+    if (len > 0 && memchr(contents, 0, len) != NULL) {
+        set_error(err_code, err_msg, "NOT_TEXT", "binary file is not supported");
+        g_free(contents);
+        g_free(path);
+        return NULL;
+    }
+    json_object *res = json_object_new_object();
+    json_object_object_add(res, "path", json_object_new_string(path));
+    json_object_object_add(res, "content", json_object_new_string_len(contents, (int)len));
+    json_object_object_add(res, "size", json_object_new_int64((int64_t)len));
+    json_object_object_add(res, "mtime", json_object_new_int64((int64_t)st.st_mtime));
+    g_free(contents);
+    g_free(path);
+    return res;
+}
+
+static json_object *files_write_text(json_object *params, char **err_code, char **err_msg)
+{
+    const char *raw = param_str(params, "path");
+    json_object *content_obj = NULL;
+    if (!raw || !*raw || !json_object_object_get_ex(params, "content", &content_obj) ||
+        !content_obj || !json_object_is_type(content_obj, json_type_string)) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "path and content are required");
+        return NULL;
+    }
+    const char *content = json_object_get_string(content_obj);
+    size_t len = json_object_get_string_len(content_obj);
+    if (len > OKDE_TEXT_LIMIT) {
+        set_error(err_code, err_msg, "TOO_LARGE", "text content exceeds 2 MB limit");
+        return NULL;
+    }
+    if (memchr(content, 0, len) != NULL) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "text content contains NUL bytes");
+        return NULL;
+    }
+    char *path = g_canonicalize_filename(raw, NULL);
+    if (!path_allowed(path)) {
+        set_error(err_code, err_msg, "AUTH_DENIED", "invalid path");
+        g_free(path);
+        return NULL;
+    }
+    struct stat st;
+    if (lstat(path, &st) == 0 && !S_ISREG(st.st_mode)) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "target is not a regular file");
+        g_free(path);
+        return NULL;
+    }
+    char *dir = g_path_get_dirname(path);
+    if (access(dir, W_OK) != 0) {
+        set_error(err_code, err_msg, "IO_ERROR", g_strerror(errno));
+        g_free(dir);
+        g_free(path);
+        return NULL;
+    }
+    g_free(dir);
+    if (!g_file_set_contents(path, content, (gssize)len, NULL)) {
+        set_error(err_code, err_msg, "IO_ERROR", "failed to save file");
+        g_free(path);
+        return NULL;
+    }
+    g_chmod(path, 0644);
+    json_object *res = json_object_new_object();
+    json_object_object_add(res, "path", json_object_new_string(path));
+    json_object_object_add(res, "size", json_object_new_int64((int64_t)len));
+    stat(path, &st);
+    json_object_object_add(res, "mtime", json_object_new_int64((int64_t)st.st_mtime));
+    g_free(path);
+    return res;
+}
+
+static gboolean app_id_valid(const char *id)
+{
+    if (!id || !*id || strlen(id) > 64) return FALSE;
+    for (const char *p = id; *p; p++) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '-' || *p == '_'))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static char *appdata_path(const char *app)
+{
+    return g_build_filename(g_get_user_data_dir(), "ok-de", "appdata",
+                            app, NULL);
+}
+
+static json_object *appdata_load(json_object *params, char **err_code, char **err_msg)
+{
+    const char *app = param_str(params, "app");
+    if (!app_id_valid(app)) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "invalid app id");
+        return NULL;
+    }
+    char *file = g_strdup_printf("%s.json", app);
+    char *dir = appdata_path("");
+    char *path = g_build_filename(g_get_user_data_dir(), "ok-de", "appdata", file, NULL);
+    char *contents = NULL;
+    json_object *res = json_object_new_object();
+    json_object_object_add(res, "app", json_object_new_string(app));
+    if (g_file_get_contents(path, &contents, NULL, NULL)) {
+        json_object *data = json_tokener_parse(contents);
+        if (data && json_object_is_type(data, json_type_object))
+            json_object_object_add(res, "data", json_object_get(data));
+        else
+            json_object_object_add(res, "data", json_object_new_null());
+        if (data) json_object_put(data);
+        g_free(contents);
+    } else {
+        json_object_object_add(res, "data", json_object_new_null());
+    }
+    g_free(file);
+    g_free(dir);
+    g_free(path);
+    return res;
+}
+
+static json_object *appdata_save(json_object *params, char **err_code, char **err_msg)
+{
+    const char *app = param_str(params, "app");
+    json_object *data = NULL;
+    if (!app_id_valid(app) || !json_object_object_get_ex(params, "data", &data) ||
+        !data || !json_object_is_type(data, json_type_object)) {
+        set_error(err_code, err_msg, "INVALID_PARAMS", "valid app id and object data are required");
+        return NULL;
+    }
+    const char *text = json_object_to_json_string_ext(data, JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_SPACED);
+    size_t len = strlen(text);
+    if (len > OKDE_APPDATA_LIMIT) {
+        set_error(err_code, err_msg, "TOO_LARGE", "application data exceeds 1 MB limit");
+        return NULL;
+    }
+    char *dir = g_build_filename(g_get_user_data_dir(), "ok-de", "appdata", NULL);
+    if (g_mkdir_with_parents(dir, 0700) != 0) {
+        set_error(err_code, err_msg, "IO_ERROR", "failed to create appdata directory");
+        g_free(dir);
+        return NULL;
+    }
+    g_free(dir);
+    char *file = g_strdup_printf("%s.json", app);
+    char *path = g_build_filename(g_get_user_data_dir(), "ok-de", "appdata", file, NULL);
+    gboolean ok = g_file_set_contents(path, text, (gssize)len, NULL);
+    if (ok) g_chmod(path, 0600);
+    g_free(file);
+    g_free(path);
+    if (!ok) {
+        set_error(err_code, err_msg, "IO_ERROR", "failed to save application data");
+        return NULL;
+    }
+    json_object *res = json_object_new_object();
+    json_object_object_add(res, "app", json_object_new_string(app));
+    json_object_object_add(res, "size", json_object_new_int64((int64_t)len));
+    return res;
+}
+
 /* ------------------------------------------------------------------ */
 /* Terminal / PTY                                                     */
 /* ------------------------------------------------------------------ */
@@ -1346,6 +1609,10 @@ static json_object *dispatch(const char *method, json_object *params,
     if (strcmp(method, "files.delete") == 0) return files_delete(params, err_code, err_msg);
     if (strcmp(method, "files.trash") == 0) return files_trash(params, err_code, err_msg);
     if (strcmp(method, "files.open") == 0) return files_open(params, err_code, err_msg);
+    if (strcmp(method, "files.readText") == 0) return files_read_text(params, err_code, err_msg);
+    if (strcmp(method, "files.writeText") == 0) return files_write_text(params, err_code, err_msg);
+    if (strcmp(method, "appdata.load") == 0) return appdata_load(params, err_code, err_msg);
+    if (strcmp(method, "appdata.save") == 0) return appdata_save(params, err_code, err_msg);
 
     if (strcmp(method, "terminal.open") == 0) return terminal_open(params, err_code, err_msg);
     if (strcmp(method, "terminal.input") == 0) return terminal_input(params, err_code, err_msg);

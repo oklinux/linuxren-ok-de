@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=大鲨鱼
+Name[en]=Big Shark
+Comment=吞食成长小游戏
+Exec=ok-de-games-shark
+Icon=applications-games
+Terminal=false
+Categories=Game;ArcadeGame;

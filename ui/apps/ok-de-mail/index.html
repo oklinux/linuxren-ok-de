@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de 邮件</title>
+<link rel="stylesheet" href="common/okde.css">
+<link rel="stylesheet" href="common/apps.css">
+<style>
+  #mail-wrap { padding: 0; gap: 0; position: relative; }
+  .mail-body { flex: 1 1 auto; display: flex; min-height: 0; overflow: hidden; }
+  .mail-side { flex: 0 0 138px; background: #e7e4dc; border-right: 1px solid #aaa69d; overflow: auto; padding: 6px; }
+  .side-title, .pane-title { font-size: 12px; font-weight: bold; color: #555; padding: 2px 4px 5px; border-bottom: 1px solid #d2cec5; margin-bottom: 4px; }
+  .folder-item { display: block; width: 100%; text-align: left; padding: 5px 7px; margin-bottom: 2px; border: 1px solid transparent; background: transparent; color: #222; cursor: pointer; border-radius: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .folder-item:hover { background: #dbe7f4; border-color: #a8c4e0; }
+  .folder-item.active { background: #2f6fb3; border-color: #1d5fa6; color: #fff; }
+  .mail-list-pane { flex: 0 0 250px; display: flex; flex-direction: column; border-right: 1px solid #c2bfb6; background: #f5f3ee; min-width: 0; }
+  .mail-list-pane .pane-title { padding: 7px 9px; margin: 0; background: #e8e6df; border-bottom: 1px solid #c2bfb6; }
+  #message-list { flex: 1 1 auto; overflow: auto; background: #fff; }
+  .msg-item { padding: 7px 9px; border-bottom: 1px solid #e7e4dc; cursor: pointer; }
+  .msg-item:hover { background: #eef4fb; }
+  .msg-item.active { background: #c7dcf1; }
+  .msg-item.unread .msg-from, .msg-item.unread .msg-subject { font-weight: bold; color: #143a63; }
+  .msg-from { font-size: 13px; color: #333; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .msg-subject { font-size: 12px; color: #555; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .msg-meta { display: flex; font-size: 11px; color: #888; margin-top: 2px; }
+  .msg-meta .spacer { flex: 1 1 auto; }
+  .mail-read-pane { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; background: #fff; }
+  .reader-toolbar { flex: 0 0 auto; display: flex; align-items: center; gap: 5px; padding: 5px 7px; background: #e8e6df; border-bottom: 1px solid #c2bfb6; }
+  .reader-toolbar .spacer { flex: 1 1 auto; }
+  .reader-head { flex: 0 0 auto; padding: 8px 12px; border-bottom: 1px solid #ddd9d0; background: #faf9f5; display: none; }
+  .reader-head .r-subject { font-size: 16px; font-weight: bold; color: #163e68; margin-bottom: 4px; word-wrap: break-word; }
+  .reader-head .r-line { font-size: 12px; color: #555; margin-top: 2px; word-wrap: break-word; }
+  .reader-head .r-att { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px; }
+  .reader-head .att-btn { font-size: 12px; }
+  .reader-body { flex: 1 1 auto; overflow: auto; padding: 10px 14px; user-select: text; -webkit-user-select: text; }
+  .reader-body .mail-text { white-space: pre-wrap; word-wrap: break-word; font-family: var(--mono); font-size: 13px; line-height: 1.55; color: #222; margin: 0; }
+  .reader-body .mail-html { font-size: 13px; line-height: 1.55; color: #222; word-wrap: break-word; }
+  .reader-body .mail-html img { max-width: 100%; height: auto; }
+  .reader-body .mail-html table { max-width: 100%; }
+  .overlay { position: absolute; left: 0; top: 0; right: 0; bottom: 0; background: rgba(20, 30, 40, 0.38); z-index: 50; display: flex; align-items: center; justify-content: center; padding: 16px; }
+  .overlay.hidden { display: none; }
+  .modal { width: 560px; max-width: 100%; max-height: 100%; background: #f4f2ec; border: 1px solid #6e6b64; box-shadow: 0 4px 18px rgba(0,0,0,0.35); display: flex; flex-direction: column; border-radius: 2px; }
+  .modal-title { flex: 0 0 auto; display: flex; align-items: center; padding: 5px 8px; background: linear-gradient(#3a78bd, #245c9c); color: #fff; font-weight: bold; font-size: 13px; }
+  .modal-title span { flex: 1 1 auto; }
+  .modal-title .win-btn { background: #dde7f3; color: #163e68; border: 1px solid #163e68; width: 20px; height: 20px; line-height: 16px; padding: 0; cursor: pointer; font-weight: bold; border-radius: 2px; }
+  .modal-body { flex: 1 1 auto; overflow: auto; padding: 10px 12px; }
+  .modal-body .app-row { margin-bottom: 6px; }
+  .modal-body .app-row > label { min-width: 78px; font-size: 12px; color: #333; }
+  .modal-foot { flex: 0 0 auto; display: flex; gap: 6px; align-items: center; padding: 7px 12px; border-top: 1px solid #ccc8be; background: #e8e6df; }
+  .modal-foot .spacer { flex: 1 1 auto; }
+  .acct-bar { display: flex; gap: 6px; align-items: center; margin-bottom: 8px; }
+  .acct-bar select { flex: 1 1 auto; min-width: 0; }
+  .mail-form-row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
+  .mail-form-row > label:first-child { flex: 0 0 52px; font-size: 12px; color: #333; }
+  .mail-form-row label.inline-check { flex: 1 1 auto; }
+  .mail-form-row .app-input, .mail-form-row .app-select { flex: 1 1 auto; min-width: 0; }
+  .mail-textarea { width: 100%; height: 180px; font-family: var(--mono); font-size: 13px; line-height: 1.5; resize: vertical; }
+  .att-list { margin-top: 5px; }
+  .att-item { display: flex; align-items: center; gap: 5px; font-size: 12px; padding: 2px 0; }
+  .att-item .name { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .toast { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); background: #24384e; color: #fff; padding: 6px 14px; border-radius: 3px; font-size: 12px; z-index: 70; max-width: 80%; box-shadow: 0 2px 8px rgba(0,0,0,0.3); }
+  .toast.hidden { display: none; }
+  .toast.err { background: #8e2a20; }
+  .inline-check { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: #333; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title">邮件</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body" id="mail-wrap">
+    <div class="app-toolbar">
+      <span class="app-hint">账户</span>
+      <select id="acct-select" class="app-select" style="max-width:190px;"></select>
+      <button class="app-btn primary" id="btn-compose">写邮件</button>
+      <button class="app-btn" id="btn-accounts">账户管理</button>
+      <button class="app-btn" id="btn-refresh">刷新</button>
+      <span class="spacer"></span>
+      <span id="status" class="app-hint"></span>
+    </div>
+    <div class="mail-body">
+      <div class="mail-side">
+        <div class="side-title">文件夹</div>
+        <div id="folder-list"><div class="app-empty" style="padding:10px 2px;font-size:12px;">—</div></div>
+      </div>
+      <div class="mail-list-pane">
+        <div class="pane-title" id="folder-title">收件箱</div>
+        <div id="message-list"><div class="app-empty" style="padding:16px 8px;font-size:12px;">暂无邮件</div></div>
+      </div>
+      <div class="mail-read-pane">
+        <div class="reader-toolbar">
+          <button class="app-btn" id="btn-reply" disabled>回复</button>
+          <button class="app-btn" id="btn-flag" disabled>标记未读</button>
+          <button class="app-btn danger" id="btn-delete" disabled>删除</button>
+          <span class="spacer"></span>
+          <span id="reader-status" class="app-hint"></span>
+        </div>
+        <div class="reader-head" id="reader-head"></div>
+        <div class="reader-body" id="reader-body"><div class="app-empty">选择一封邮件查看</div></div>
+      </div>
+    </div>
+    <div class="overlay hidden" id="overlay">
+      <div class="modal" id="modal">
+        <div class="modal-title"><span id="modal-title">窗口</span><button class="win-btn" id="modal-close" title="关闭">×</button></div>
+        <div class="modal-body" id="modal-body"></div>
+        <div class="modal-foot" id="modal-foot"></div>
+      </div>
+    </div>
+    <div class="toast hidden" id="toast"></div>
+  </div>
+</div>
+<script src="common/okde.js"></script>
+<script src="mail.js"></script>
+</body>
+</html>

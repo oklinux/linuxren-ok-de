@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=邮件
+Name[en]=Mail
+Comment=读写 IMAP / SMTP 邮件
+Exec=ok-de-mail %U
+Icon=mail-message-new
+Terminal=false
+MimeType=x-scheme-handler/mailto;message/rfc822;
+Categories=Network;Email;

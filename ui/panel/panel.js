@@ -12,6 +12,11 @@
   var busy = false;
   var lastTasks = [];
   var lastWorkspaces = [];
+  var settings = {};
+  var clockFormat = "24h";
+  var dateFormat = "YYYY-MM-DD";
+  var showClock = true;
+  var showTasks = true;
 
   function showError(msg) {
     if (!msg) {
@@ -27,12 +32,40 @@
     var kind = btn.getAttribute("data-kind");
     var iconMap = { files: "files", terminal: "terminal", settings: "settings" };
     btn.innerHTML = OKDE.icon(iconMap[kind] || "files", 20);
+    btn.title = kind === "settings" ? "设置中心" : (kind === "files" ? "文件管理器" : "终端");
     btn.addEventListener("click", function () {
+      if (kind === "settings") {
+        OKDE.call("apps.launch", { id: "ok-de-settings" }).catch(function () {
+          return OKDE.call("shell.requestOpen", { kind: "settings" });
+        }).catch(function (err) {
+          showError("打开失败: " + OKDE.errorText(err));
+        });
+        return;
+      }
       OKDE.call("shell.requestOpen", { kind: kind }).catch(function (err) {
         showError("打开失败: " + OKDE.errorText(err));
       });
     });
   });
+
+  function applySettings(s) {
+    settings = s || {};
+    var panel = settings.panel || {};
+    var clock = settings.clock || {};
+    var date = settings.date || {};
+    clockFormat = clock.format === "12h" ? "12h" : "24h";
+    dateFormat = date.format || "YYYY-MM-DD";
+    showClock = panel.showClock !== false;
+    showTasks = panel.showTasks !== false;
+    var clockEl = clockTime.parentNode;
+    if (clockEl) clockEl.style.display = showClock ? "" : "none";
+    tasksEl.style.display = showTasks ? "flex" : "none";
+    updateClock();
+  }
+
+  function refreshSettings() {
+    OKDE.call("settings.get").then(applySettings).catch(function () {});
+  }
 
   startBtn.addEventListener("click", function () {
     OKDE.call("shell.requestOpen", { kind: "launcher" }).catch(function (err) {
@@ -54,8 +87,20 @@
     var now = new Date();
     function p(n) { return n < 10 ? "0" + n : "" + n; }
     var weeks = ["日", "一", "二", "三", "四", "五", "六"];
-    clockTime.textContent = p(now.getHours()) + ":" + p(now.getMinutes());
-    clockDate.textContent = p(now.getMonth() + 1) + "-" + p(now.getDate()) + " 周" + weeks[now.getDay()];
+    var h = now.getHours();
+    if (clockFormat === "12h") {
+      var ap = h >= 12 ? "下午" : "上午";
+      h = h % 12; if (h === 0) h = 12;
+      clockTime.textContent = ap + " " + h + ":" + p(now.getMinutes());
+    } else {
+      clockTime.textContent = p(h) + ":" + p(now.getMinutes());
+    }
+    var y = now.getFullYear(), mo = p(now.getMonth() + 1), da = p(now.getDate());
+    var ds;
+    if (dateFormat === "YYYY/MM/DD") ds = y + "/" + mo + "/" + da;
+    else if (dateFormat === "MM-DD") ds = mo + "-" + da;
+    else ds = y + "-" + mo + "-" + da;
+    clockDate.textContent = ds + " 周" + weeks[now.getDay()];
   }
   updateClock();
   setInterval(updateClock, 1000);
@@ -74,6 +119,7 @@
   function renderTasks(wins) {
     lastTasks = taskbarWindows(wins);
     tasksEl.innerHTML = "";
+    tasksEl.style.display = showTasks ? "flex" : "none";
     lastTasks.forEach(function (w) {
       var btn = document.createElement("div");
       btn.className = "task" + (w.focused ? " active" : "");
@@ -149,10 +195,12 @@
   }
 
   OKDE.ready.then(function () {
+    refreshSettings();
     refresh();
     setInterval(refresh, 1000);
     OKDE.on("shell.open", function () { refresh(); });
     OKDE.on("shell.close", function () { refresh(); });
+    OKDE.on("settings.changed", refreshSettings);
   }).catch(function (err) {
     showError("原生桥未就绪: " + OKDE.errorText(err));
   });

@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de 文本编辑器</title>
+<link rel="stylesheet" href="common/okde.css">
+<link rel="stylesheet" href="common/apps.css">
+<style>
+  #editor-area { flex: 1 1 auto; display: flex; min-height: 0; background: #fff; border-top: 1px solid #c2bfb6; }
+  #gutter { flex: 0 0 46px; overflow: hidden; background: #efede7; border-right: 1px solid #c9c5bc;
+    font-family: var(--mono); font-size: 13px; line-height: 19px; color: #777; text-align: right; padding: 6px 5px 0 0; user-select: none; }
+  #text { flex: 1 1 auto; width: 100%; height: 100%; border: 0; outline: 0; resize: none; padding: 6px 8px;
+    font-family: var(--mono); font-size: 13px; line-height: 19px; color: #111; background: #fff;
+    white-space: pre; overflow: auto; user-select: text; -webkit-user-select: text; }
+  #findbar { display: none; align-items: center; gap: 5px; padding: 4px 7px; background: #e8e6df; border-bottom: 1px solid #c2bfb6; }
+  #findbar input { width: 150px; }
+  #overlay { position: absolute; left: 0; top: 0; right: 0; bottom: 0; background: rgba(0,0,0,.25); display: none; align-items: center; justify-content: center; z-index: 30; }
+  #dialog { width: 520px; max-width: 88%; height: 360px; background: var(--window-bg); border: 1px solid #5e5c56;
+    box-shadow: 3px 3px 0 rgba(0,0,0,.35); display: flex; flex-direction: column; }
+  #dialog .window-body { padding: 8px; }
+  #dialog-list { flex: 1 1 auto; overflow: auto; background: #fff; border: 1px solid #9a968d; }
+  #dialog-list .ditem { padding: 4px 8px; border-bottom: 1px solid #eeece6; cursor: pointer; }
+  #dialog-list .ditem:hover { background: #eef4fb; }
+  #dialog-path { flex: 1 1 auto; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title" id="win-title">文本编辑器</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body" style="padding:0; gap:0;">
+    <div class="app-toolbar">
+      <button class="app-btn" id="btn-new">新建</button>
+      <button class="app-btn" id="btn-open">打开</button>
+      <button class="app-btn" id="btn-save">保存</button>
+      <button class="app-btn" id="btn-saveas">另存为</button>
+      <span class="panel-sep" style="width:1px;height:20px;background:#bbb;"></span>
+      <button class="app-btn" id="btn-find">查找</button>
+      <span class="spacer"></span>
+      <span id="status" class="app-hint"></span>
+    </div>
+    <div id="findbar">
+      <label>查找</label><input class="app-input" id="find-text" type="text">
+      <label>替换</label><input class="app-input" id="replace-text" type="text">
+      <button class="app-btn" id="find-next">下一个</button>
+      <button class="app-btn" id="replace-one">替换</button>
+      <button class="app-btn" id="replace-all">全部替换</button>
+      <button class="app-btn" id="find-close">关闭</button>
+    </div>
+    <div id="editor-area">
+      <div id="gutter"></div>
+      <textarea id="text" spellcheck="false" wrap="off"></textarea>
+    </div>
+    <div class="statusbar" id="statusbar">新建文档</div>
+  </div>
+  <div id="overlay">
+    <div id="dialog">
+      <div class="titlebar"><span class="title" id="dialog-title">打开文件</span>
+        <span class="win-btns"><button class="win-btn close" id="dialog-close">×</button></span></div>
+      <div class="window-body">
+        <div class="app-row" style="margin-bottom:4px;">
+          <button class="app-btn" id="dialog-up">上一级</button>
+          <button class="app-btn" id="dialog-home">主目录</button>
+          <input class="app-input" id="dialog-path" type="text">
+          <button class="app-btn" id="dialog-go">转到</button>
+        </div>
+        <div id="dialog-list"></div>
+        <div class="app-row" id="save-as-row" style="display:none; margin-top:6px; margin-bottom:0;">
+          <label>文件名</label><input class="app-input" id="dialog-name" type="text">
+          <button class="app-btn primary" id="dialog-save">保存</button>
+        </div>
+        <div class="app-hint" id="dialog-hint"></div>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="common/okde.js"></script>
+<script src="editor.js"></script>
+</body>
+</html>

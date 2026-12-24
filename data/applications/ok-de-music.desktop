@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=音乐播放器
+Name[en]=Music Player
+Comment=播放本地音乐和播放列表
+Exec=ok-de-music %F
+Icon=audio-x-generic
+Terminal=false
+MimeType=audio/*;
+Categories=AudioVideo;Audio;

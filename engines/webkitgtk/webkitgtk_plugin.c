@@ -221,8 +221,8 @@ static gboolean decide_policy_cb(WebKitWebView *webview,
                                  WebKitPolicyDecisionType type,
                                  gpointer user_data)
 {
+    struct WkSurface *s = user_data;
     (void)webview;
-    (void)user_data;
     if (type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION &&
         type != WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION)
         return FALSE;
@@ -236,6 +236,9 @@ static gboolean decide_policy_cb(WebKitWebView *webview,
     const char *uri = req ? webkit_uri_request_get_uri(req) : NULL;
     if (!uri) return FALSE;
     if (strcmp(uri, "about:blank") == 0) return FALSE;
+    if (s && strcmp(s->kind, "ok-de-browser") == 0 &&
+        (strncasecmp(uri, "http://", 7) == 0 || strncasecmp(uri, "https://", 8) == 0))
+        return FALSE;
     char *resolved = resolve_ui_uri(uri);
     if (!resolved) {
         webkit_policy_decision_ignore(decision);
@@ -263,6 +266,18 @@ static const char *surface_title(const char *kind)
     if (strcmp(kind, "terminal") == 0) return "ok-de Terminal";
     if (strcmp(kind, "panel") == 0) return "ok-de Panel";
     if (strcmp(kind, "desktop") == 0) return "ok-de Desktop";
+    if (strcmp(kind, "ok-de-settings") == 0) return "ok-de 设置中心";
+    if (strcmp(kind, "ok-de-calculator") == 0) return "ok-de 计算器";
+    if (strcmp(kind, "ok-de-editor") == 0) return "ok-de 文本编辑器";
+    if (strcmp(kind, "ok-de-calendar") == 0) return "ok-de 日历";
+    if (strcmp(kind, "ok-de-browser") == 0) return "ok-de 浏览器";
+    if (strcmp(kind, "ok-de-video") == 0) return "ok-de 视频播放器";
+    if (strcmp(kind, "ok-de-music") == 0) return "ok-de 音乐播放器";
+    if (strcmp(kind, "ok-de-mail") == 0) return "ok-de 邮件";
+    if (strcmp(kind, "ok-de-games-doudizhu") == 0) return "ok-de 斗地主";
+    if (strcmp(kind, "ok-de-games-shark") == 0) return "ok-de 大鲨鱼";
+    if (strcmp(kind, "ok-de-games-house") == 0) return "ok-de 拆房子";
+    if (*kind) return kind;
     return "ok-de";
 }
 
@@ -311,6 +326,8 @@ static void do_create(void *arg)
         "enable-developer-extras", TRUE,
         "allow-file-access-from-file-urls", TRUE,
         NULL);
+    if (strcmp(s->kind, "ok-de-browser") == 0)
+        webkit_settings_set_allow_universal_access_from_file_urls(wsettings, TRUE);
     webkit_web_view_set_settings(WEBKIT_WEB_VIEW(webview), wsettings);
     g_object_unref(wsettings);
     g_signal_connect(webview, "decide-policy", G_CALLBACK(decide_policy_cb), s);

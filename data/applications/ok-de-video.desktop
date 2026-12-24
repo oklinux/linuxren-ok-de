@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=视频播放器
+Name[en]=Video Player
+Comment=播放本地视频和字幕
+Exec=ok-de-video %F
+Icon=video-x-generic
+Terminal=false
+MimeType=video/*;
+Categories=AudioVideo;Video;

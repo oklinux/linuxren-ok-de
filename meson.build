@@ -8,6 +8,7 @@ x11_dep = cc.find_library('X11', required: true)
 xrandr_dep = cc.find_library('Xrandr', required: true)
 pthread_dep = dependency('threads')
 dl_dep = cc.find_library('dl', required: true)
+openssl_dep = dependency('openssl', required: false)
 util_dep = cc.find_library('util', required: false)
 inc = include_directories('.')
 
@@ -57,3 +58,58 @@ install_data('scripts/ok-de-shell-session',
   install_mode: 'rwxr-xr-x')
 
 install_subdir('ui', install_dir: get_option('datadir') / 'ok-de')
+
+# ------------------------------------------------------------------
+# Independent ok-de applications (C host + HTML/CSS/JS UI)
+# ------------------------------------------------------------------
+okde_apps = [
+  'ok-de-settings', 'ok-de-editor', 'ok-de-browser', 'ok-de-calculator',
+  'ok-de-calendar', 'ok-de-video', 'ok-de-music', 'ok-de-mail',
+  'ok-de-games-doudizhu', 'ok-de-games-shark', 'ok-de-games-house',
+]
+
+okde_common_ui = files(
+  'ui/common/okde.css',
+  'ui/common/okde.js',
+  'ui/common/apps.css',
+  'ui/common/media.js',
+)
+
+foreach app : okde_apps
+  app_sources = ['apps/app_host.c', 'apps/' + app + '.c']
+  app_deps = [okde_compat_dep, pthread_dep, dl_dep]
+  app_c_args = []
+  if app == 'ok-de-mail'
+    app_sources += ['apps/mail_net.c']
+    if openssl_dep.found()
+      app_deps += [openssl_dep]
+      app_c_args += ['-DHAVE_OPENSSL']
+    endif
+  endif
+  executable(app, app_sources,
+    include_directories: inc,
+    dependencies: app_deps,
+    c_args: app_c_args,
+    install: true,
+    install_dir: get_option('bindir'))
+  install_subdir('ui/apps/' + app,
+    install_dir: get_option('datadir') / 'ok-de' / 'apps')
+  install_data(okde_common_ui,
+    install_dir: get_option('datadir') / 'ok-de' / 'apps' / app / 'common')
+endforeach
+
+okde_desktop_files = files(
+  'data/applications/ok-de-settings.desktop',
+  'data/applications/ok-de-editor.desktop',
+  'data/applications/ok-de-browser.desktop',
+  'data/applications/ok-de-calculator.desktop',
+  'data/applications/ok-de-calendar.desktop',
+  'data/applications/ok-de-video.desktop',
+  'data/applications/ok-de-music.desktop',
+  'data/applications/ok-de-mail.desktop',
+  'data/applications/ok-de-games-doudizhu.desktop',
+  'data/applications/ok-de-games-shark.desktop',
+  'data/applications/ok-de-games-house.desktop',
+)
+install_data(okde_desktop_files,
+  install_dir: get_option('datadir') / 'applications')

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=设置中心
+Name[en]=Settings
+Comment=配置 ok-de 外观、任务栏、默认应用与日期时间
+Exec=ok-de-settings
+Icon=preferences-system
+Terminal=false
+Categories=Settings;DesktopSettings;

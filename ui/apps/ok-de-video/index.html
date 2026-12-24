@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de 视频播放器</title>
+<link rel="stylesheet" href="common/okde.css">
+<link rel="stylesheet" href="common/apps.css">
+<style>
+  #video-wrap { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; background: #0d1117; }
+  #screen { flex: 1 1 auto; position: relative; min-height: 0; display: flex; align-items: center; justify-content: center; background: #000; }
+  #video { width: 100%; height: 100%; max-height: 100%; background: #000; outline: 0; }
+  #placeholder { position: absolute; left: 0; top: 0; right: 0; bottom: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; color: #b8c6d4; gap: 10px; pointer-events: none; }
+  #placeholder .big { font-size: 20px; color: #e4edf5; }
+  #controls { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; padding: 6px 8px; background: #1b2430; color: #e6eef5; }
+  #controls .app-btn { background: linear-gradient(#34495e, #22303d); border-color: #53697e; border-top-color: #7b93a8; border-left-color: #7b93a8; color: #fff; }
+  #seek { flex: 1 1 auto; min-width: 80px; }
+  #time { font-family: var(--mono); font-size: 12px; min-width: 102px; text-align: center; }
+  #volume { width: 78px; }
+  #speed { background: #22303d; color: #fff; border: 1px solid #53697e; padding: 3px 4px; }
+  #sub-toggle { min-width: 58px; }
+  #subtitle-info { font-size: 11px; color: #9fb2c4; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #overlay { position: absolute; left: 0; top: 0; right: 0; bottom: 0; background: rgba(0,0,0,.35); display: none;
+    align-items: center; justify-content: center; z-index: 30; }
+  #dialog { width: 560px; max-width: 90%; height: 400px; background: var(--window-bg); border: 1px solid #5e5c56;
+    box-shadow: 3px 3px 0 rgba(0,0,0,.35); display: flex; flex-direction: column; }
+  #dialog .window-body { padding: 8px; }
+  #dialog-list { flex: 1 1 auto; overflow: auto; background: #fff; border: 1px solid #9a968d; }
+  #dialog-list .ditem { padding: 4px 8px; border-bottom: 1px solid #eeece6; cursor: pointer; }
+  #dialog-list .ditem:hover { background: #eef4fb; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title" id="win-title">视频播放器</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body" style="padding:0; gap:0;">
+    <div class="app-toolbar">
+      <button class="app-btn" id="btn-open">打开视频</button>
+      <button class="app-btn" id="btn-sub">加载字幕</button>
+      <span id="subtitle-info">未加载字幕</span>
+      <span class="spacer"></span>
+      <span id="status" class="app-hint">支持 HTML5 可解码的本地视频</span>
+    </div>
+    <div id="video-wrap">
+      <div id="screen">
+        <video id="video" controls="false" preload="metadata" playsinline="true"></video>
+        <div id="placeholder">
+          <div class="big">打开本地视频开始播放</div>
+          <div>支持 WebVTT 字幕，SRT 会自动转换为 WebVTT</div>
+        </div>
+      </div>
+      <div id="controls">
+        <button class="app-btn" id="play-btn">播放</button>
+        <span id="time">0:00 / 0:00</span>
+        <input id="seek" type="range" min="0" max="1000" value="0" step="1">
+        <button class="app-btn" id="speed-dec" title="减速">−</button>
+        <select id="speed" title="播放速度">
+          <option value="0.5">0.5×</option>
+          <option value="0.75">0.75×</option>
+          <option value="1">1×</option>
+          <option value="1.25">1.25×</option>
+          <option value="1.5">1.5×</option>
+          <option value="2">2×</option>
+        </select>
+        <button class="app-btn" id="speed-inc" title="加速">+</button>
+        <button class="app-btn" id="sub-toggle">字幕：关</button>
+        <button class="app-btn" id="vol-dec" title="音量减小">🔉</button>
+        <input id="volume" type="range" min="0" max="100" value="80">
+        <button class="app-btn" id="vol-inc" title="音量增大">🔊</button>
+        <button class="app-btn" id="fullscreen-btn">全屏</button>
+      </div>
+    </div>
+  </div>
+  <div id="overlay">
+    <div id="dialog">
+      <div class="titlebar"><span class="title" id="dialog-title">打开视频</span>
+        <span class="win-btns"><button class="win-btn close" id="dialog-close">×</button></span></div>
+      <div class="window-body">
+        <div class="app-row" style="margin-bottom:4px;">
+          <button class="app-btn" id="dialog-up">上一级</button>
+          <button class="app-btn" id="dialog-home">主目录</button>
+          <input class="app-input" id="dialog-path" type="text">
+          <button class="app-btn" id="dialog-go">转到</button>
+        </div>
+        <div id="dialog-list"></div>
+        <div class="app-hint" id="dialog-hint"></div>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="common/okde.js"></script>
+<script src="common/media.js"></script>
+<script src="video.js"></script>
+</body>
+</html>

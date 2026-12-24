@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=计算器
+Name[en]=Calculator
+Comment=基础计算器
+Exec=ok-de-calculator
+Icon=accessories-calculator
+Terminal=false
+Categories=Utility;Calculator;

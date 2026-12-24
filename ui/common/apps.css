@@ -1,0 +1,61 @@
+/* Shared styles for ok-de independent applications. */
+html, body { background: transparent; }
+.window { width: 100%; height: 100%; }
+.app-body { flex: 1 1 auto; display: flex; min-height: 0; overflow: hidden; }
+.app-side {
+  flex: 0 0 152px; overflow: auto; background: #e7e4dc;
+  border-right: 1px solid #aaa69d; padding: 6px;
+}
+.app-side-item {
+  display: block; width: 100%; text-align: left; padding: 6px 8px;
+  margin-bottom: 3px; border: 1px solid transparent; background: transparent;
+  color: #222; cursor: pointer; border-radius: 2px;
+}
+.app-side-item:hover { background: #dbe7f4; border-color: #a8c4e0; }
+.app-side-item.active { background: #2f6fb3; border-color: #1d5fa6; color: #fff; }
+.app-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.app-toolbar {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+  padding: 5px 7px; background: #e8e6df; border-bottom: 1px solid #c2bfb6;
+}
+.app-toolbar .spacer { flex: 1 1 auto; }
+.app-content { flex: 1 1 auto; overflow: auto; padding: 10px 12px; background: #fbfaf6; }
+.app-content.white { background: #fff; }
+.app-content.center { display: flex; align-items: center; justify-content: center; }
+.app-btn {
+  border: 1px solid #8b887f; border-top-color: #fff; border-left-color: #fff;
+  background: linear-gradient(#faf9f5, #dedbd4); color: #222; padding: 4px 10px;
+  cursor: pointer; border-radius: 2px;
+}
+.app-btn:hover { background: linear-gradient(#fff, #e6eef8); border-color: #6d9dcf; }
+.app-btn:active { background: #cfd8e4; }
+.app-btn.primary { background: linear-gradient(#4f94d8, #2f6fb3); border-color: #1d5fa6; color: #fff; }
+.app-btn.danger { background: linear-gradient(#e28a80, #b03a2e); color: #fff; border-color: #8e2a20; }
+.app-input, .app-select, .app-textarea {
+  border: 1px solid #8d8a82; background: #fff; color: #111; padding: 4px 6px;
+  user-select: text; -webkit-user-select: text;
+}
+.app-input:focus, .app-select:focus, .app-textarea:focus { outline: 1px solid #5b93d0; }
+.app-textarea { font-family: var(--mono); resize: none; width: 100%; height: 100%; }
+.app-title { font-size: 16px; font-weight: bold; color: #1f4f86; margin: 0 0 8px; }
+.app-sub { color: #666; font-size: 12px; }
+.app-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+.app-row > label { flex: 0 0 auto; min-width: 88px; }
+.app-row > .app-input, .app-row > .app-select { flex: 1 1 auto; min-width: 0; }
+.app-card {
+  background: #fff; border: 1px solid #c9c5bc; padding: 9px 11px; margin-bottom: 8px;
+}
+.app-hint { color: #666; font-size: 12px; line-height: 1.6; }
+.app-empty { color: #777; padding: 24px; text-align: center; }
+.app-list { list-style: none; margin: 0; padding: 0; }
+.app-list li {
+  padding: 6px 8px; border-bottom: 1px solid #e7e4dc; cursor: default;
+}
+.app-list li:hover { background: #eef4fb; }
+.app-list li.selected { background: #b9d4ee; }
+.app-tag { display: inline-block; font-size: 11px; padding: 1px 5px; border-radius: 2px; background: #dce8f5; color: #24527f; margin-left: 4px; }
+.app-error { color: #a6261b; font-size: 12px; }
+.app-ok { color: #286b32; font-size: 12px; }
+.app-grid { display: grid; gap: 8px; }
+.app-divider { height: 1px; background: #d6d2c9; margin: 10px 0; }
+.app-frame { width: 100%; height: 100%; border: 0; background: #fff; }

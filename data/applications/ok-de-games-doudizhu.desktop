@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=斗地主
+Name[en]=Dou Dizhu
+Comment=单机斗地主小游戏
+Exec=ok-de-games-doudizhu
+Icon=applications-games
+Terminal=false
+Categories=Game;CardGame;
