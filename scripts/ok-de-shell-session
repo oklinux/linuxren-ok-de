@@ -15,6 +15,76 @@ fi
 ENGINE_DIR="${OKDE_ENGINE_DIR:-$PREFIX/lib/ok-de/shell/engines}"
 UI_DIR="${OKDE_UI_DIR:-$PREFIX/share/ok-de/ui}"
 
+# Locate QtWebEngineProcess flexibly. Slackware-like layouts may put the Qt
+# WebEngine helper under /usr/lib64/qt6/bin while Qt itself expects
+# /usr/lib/qt6/bin, so probe Qt's own paths and the actual loaded library dirs.
+find_qtwebengine_process() {
+    if [ -n "${QTWEBENGINEPROCESS_PATH:-}" ] && [ -x "$QTWEBENGINEPROCESS_PATH" ]; then
+        printf '%s\n' "$QTWEBENGINEPROCESS_PATH"
+        return 0
+    fi
+
+    # Ask Qt where its library executables live.
+    for _qtool in qtpaths6 qtpaths qmake6 qmake; do
+        _qpath=$(command -v "$_qtool" 2>/dev/null || true)
+        [ -n "$_qpath" ] || continue
+        for _arg in --query -query; do
+            _qdir=$("$_qpath" "$_arg" QT_INSTALL_LIBEXECS 2>/dev/null || true)
+            if [ -n "$_qdir" ] && [ -x "$_qdir/QtWebEngineProcess" ]; then
+                printf '%s\n' "$_qdir/QtWebEngineProcess"
+                return 0
+            fi
+        done
+    done
+
+    # Derive from the actual QtWebEngineCore library directory.
+    if command -v ldconfig >/dev/null 2>&1; then
+        for _core in $(ldconfig -p 2>/dev/null | awk '/libQt(5|6)WebEngineCore\.so/{print $NF}' | sort -u); do
+            _libdir=$(dirname "$_core")
+            for _cand in \
+                "$_libdir/qt6/bin/QtWebEngineProcess" \
+                "$_libdir/qt5/bin/QtWebEngineProcess" \
+                "$_libdir/../lib64/qt6/bin/QtWebEngineProcess" \
+                "$_libdir/../lib64/qt5/bin/QtWebEngineProcess" \
+                "$_libdir/../lib/qt6/bin/QtWebEngineProcess" \
+                "$_libdir/../lib/qt5/bin/QtWebEngineProcess"; do
+                if [ -x "$_cand" ]; then
+                    printf '%s\n' "$_cand"
+                    return 0
+                fi
+            done
+        done
+    fi
+
+    # Common fallback locations.
+    for _cand in \
+        "$PREFIX/lib/qt6/bin/QtWebEngineProcess" \
+        "$PREFIX/lib/qt5/bin/QtWebEngineProcess" \
+        /usr/lib/qt6/bin/QtWebEngineProcess \
+        /usr/lib64/qt6/bin/QtWebEngineProcess \
+        /usr/lib/qt5/bin/QtWebEngineProcess \
+        /usr/lib64/qt5/bin/QtWebEngineProcess \
+        /usr/local/lib/qt6/bin/QtWebEngineProcess \
+        /usr/local/lib64/qt6/bin/QtWebEngineProcess; do
+        if [ -x "$_cand" ]; then
+            printf '%s\n' "$_cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+_qtweb=$(find_qtwebengine_process || true)
+if [ -n "$_qtweb" ]; then
+    export QTWEBENGINEPROCESS_PATH="$_qtweb"
+fi
+
+# Chromium's sandbox cannot be used in a root desktop session.
+if [ "$(id -u)" = 0 ]; then
+    export QTWEBENGINE_DISABLE_SANDBOX=1
+    export QTWEBENGINE_CHROMIUM_FLAGS="${QTWEBENGINE_CHROMIUM_FLAGS:---no-sandbox --disable-gpu --disable-dev-shm-usage}"
+fi
+
 # 非 /usr 前缀（开发/测试前缀）运行时补齐环境；/usr 安装时这些路径本来就在默认位置。
 if [ "$PREFIX" != "/usr" ]; then
     export PATH="$BINDIR:$PATH"

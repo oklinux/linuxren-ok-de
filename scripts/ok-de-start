@@ -1,0 +1,74 @@
+#!/bin/sh
+# Start an ok-de desktop session on the active display or a local X server.
+# Intended both for interactive use and for /etc/rc.d/rc.4.local autostart.
+set -u
+
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PREFIX="${OKDE_PREFIX:-$(dirname "$SELF_DIR")}"
+BINDIR="${OKDE_BINDIR:-$PREFIX/bin}"
+SESSION="${OKDE_SESSION:-$BINDIR/ok-de-session}"
+
+if [ ! -x "$SESSION" ]; then
+    echo "ok-de-start: session launcher not found: $SESSION" >&2
+    exit 1
+fi
+
+# A display is already available (e.g. SSH X forwarding or existing X session).
+if [ -n "${DISPLAY:-}" ]; then
+    exec "$SESSION" "$@"
+fi
+
+# Minimal environment for startx when launched from init/rc.4.
+if [ -z "${HOME:-}" ]; then
+    HOME=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)
+    [ -n "$HOME" ] || HOME=/root
+    export HOME
+fi
+if [ -z "${USER:-}" ]; then
+    USER=$(id -un 2>/dev/null || echo root)
+    export USER
+fi
+export PATH="${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+
+# SAI can leave TMPDIR pointing into the installer workspace, which breaks
+# dbus-run-session/mktemp on the installed system. Force a usable temp root.
+TMPDIR="${OKDE_TMPDIR:-/tmp}"
+export TMPDIR
+
+# Make sure the per-user runtime directory exists even without a PAM login.
+RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+mkdir -p "$RUNTIME_BASE" 2>/dev/null || RUNTIME_BASE="/tmp/ok-de-runtime-$(id -u)"
+mkdir -p "$RUNTIME_BASE" 2>/dev/null || true
+chmod 700 "$RUNTIME_BASE" 2>/dev/null || true
+export XDG_RUNTIME_DIR="$RUNTIME_BASE"
+
+# QtWebEngine helper path compatibility (Slackware may install qt6 under lib64
+# while Qt's compiled-in helper search path is /usr/lib/qt6/bin).
+if [ -z "${QTWEBENGINEPROCESS_PATH:-}" ]; then
+    for p in "$PREFIX/lib/qt6/bin/QtWebEngineProcess" \
+             /usr/lib/qt6/bin/QtWebEngineProcess \
+             /usr/lib64/qt6/bin/QtWebEngineProcess; do
+        if [ -x "$p" ]; then
+            export QTWEBENGINEPROCESS_PATH="$p"
+            break
+        fi
+    done
+fi
+
+# Chromium's sandbox does not work for a root desktop session.
+if [ "$(id -u)" = 0 ]; then
+    export QTWEBENGINE_DISABLE_SANDBOX=1
+    export QTWEBENGINE_CHROMIUM_FLAGS="${QTWEBENGINE_CHROMIUM_FLAGS:---no-sandbox --disable-gpu --disable-dev-shm-usage}"
+fi
+
+STARTX=$(command -v startx 2>/dev/null || true)
+if [ -z "$STARTX" ]; then
+    echo "ok-de-start: startx not found; cannot start X server" >&2
+    exit 1
+fi
+
+# Give the session a D-Bus session bus when dbus-run-session is available.
+if command -v dbus-run-session >/dev/null 2>&1 && [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    exec dbus-run-session -- "$STARTX" "$SESSION"
+fi
+exec "$STARTX" "$SESSION"

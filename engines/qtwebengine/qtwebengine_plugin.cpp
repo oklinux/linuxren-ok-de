@@ -15,10 +15,12 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QLayout>
+#include <QLibraryInfo>
 #include <QMutex>
 #include <QPointer>
 #include <QString>
 #include <QThread>
+#include <QStringList>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWebChannel>
@@ -36,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <link.h>
 #include <functional>
 #include <map>
 #include <unistd.h>
@@ -50,6 +53,54 @@ namespace {
 
 QApplication *g_app = nullptr;
 QString g_uiDir;
+
+QString probeWebEngineProcess()
+{
+    const QByteArray env = qgetenv("QTWEBENGINEPROCESS_PATH");
+    if (!env.isEmpty() && access(env.constData(), X_OK) == 0)
+        return QString::fromLocal8Bit(env);
+
+    QStringList dirs;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    dirs << QLibraryInfo::path(QLibraryInfo::LibraryExecutablesPath);
+#else
+    dirs << QLibraryInfo::location(QLibraryInfo::LibraryExecutablesPath);
+#endif
+
+    struct CoreCtx { QString path; } ctx;
+    dl_iterate_phdr([](struct dl_phdr_info *info, size_t, void *data) -> int {
+        if (info->dlpi_name && strstr(info->dlpi_name, "WebEngineCore")) {
+            static_cast<CoreCtx *>(data)->path = QString::fromLocal8Bit(info->dlpi_name);
+            return 1;
+        }
+        return 0;
+    }, &ctx);
+    if (!ctx.path.isEmpty()) {
+        QFileInfo fi(ctx.path);
+        QString libdir = fi.isAbsolute() ? fi.absolutePath()
+                                         : QFileInfo(QDir::current(), ctx.path).absolutePath();
+        dirs << libdir + QStringLiteral("/qt6/bin")
+             << libdir + QStringLiteral("/qt5/bin")
+             << libdir + QStringLiteral("/../lib64/qt6/bin")
+             << libdir + QStringLiteral("/../lib64/qt5/bin")
+             << libdir + QStringLiteral("/../lib/qt6/bin")
+             << libdir + QStringLiteral("/../lib/qt5/bin");
+    }
+
+    dirs << QStringLiteral("/usr/lib/qt6/bin")
+         << QStringLiteral("/usr/lib64/qt6/bin")
+         << QStringLiteral("/usr/lib/qt5/bin")
+         << QStringLiteral("/usr/lib64/qt5/bin")
+         << QStringLiteral("/usr/local/lib/qt6/bin")
+         << QStringLiteral("/usr/local/lib64/qt6/bin");
+
+    for (const QString &d : dirs) {
+        QFileInfo fi(QDir::cleanPath(d) + QStringLiteral("/QtWebEngineProcess"));
+        if (fi.exists() && fi.isExecutable())
+            return fi.canonicalFilePath();
+    }
+    return QString();
+}
 
 void runOnMain(const std::function<void()> &fn)
 {
@@ -423,6 +474,10 @@ int engine_init(const char *ui_dir, const char *config_file)
         qputenv("QTWEBENGINE_CHROMIUM_FLAGS",
                 "--no-sandbox --disable-gpu --disable-dev-shm-usage");
     }
+    const QString webProc = probeWebEngineProcess();
+    if (!webProc.isEmpty())
+        qputenv("QTWEBENGINEPROCESS_PATH", QFile::encodeName(webProc));
+
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
     static int argc = 1;
     static char arg0[] = "ok-de-shell";

@@ -1,0 +1,7 @@
+#!/bin/bash
+# ok-de managed hook: start the ok-de desktop from Slackware runlevel 4.
+# Installed by the ok-de package; edit the runlevel or disable with:
+#   ok-de-autostart disable
+export HOME="${HOME:-/root}"
+export USER="${USER:-$(id -un 2>/dev/null || echo root)}"
+exec /usr/lib/ok-de/bin/ok-de-start

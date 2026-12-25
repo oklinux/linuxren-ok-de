@@ -1,0 +1,65 @@
+#!/bin/sh
+# Enable, disable, or inspect ok-de graphical autostart on Slackware.
+# Autostart uses runlevel 4 (x1 respawn /etc/rc.d/rc.4 -> rc.4.local).
+set -u
+
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PREFIX="${OKDE_PREFIX:-$(dirname "$SELF_DIR")}"
+HOOK_SRC="${OKDE_HOOK_SRC:-$PREFIX/share/ok-de/system/rc.4.local}"
+ROOT="${OKDE_ROOT:-}"
+INITTAB="${ROOT}/etc/inittab"
+RC4LOCAL="${ROOT}/etc/rc.d/rc.4.local"
+MARKER='ok-de managed hook'
+
+usage() {
+    echo "usage: $(basename "$0") enable|disable|status" >&2
+    exit 2
+}
+
+case "${1:-status}" in
+    enable)
+        if [ ! -f "$INITTAB" ]; then
+            echo "ok-de-autostart: missing $INITTAB" >&2
+            exit 1
+        fi
+        sed -i 's/^id:[0-9]:initdefault:/id:4:initdefault:/' "$INITTAB"
+        if [ -f "$RC4LOCAL" ] && ! grep -q "$MARKER" "$RC4LOCAL"; then
+            echo "ok-de-autostart: keeping existing $RC4LOCAL (not an ok-de hook)" >&2
+        else
+            mkdir -p "$(dirname "$RC4LOCAL")"
+            if [ -f "$HOOK_SRC" ]; then
+                cp "$HOOK_SRC" "$RC4LOCAL"
+            else
+                cat > "$RC4LOCAL" <<'HOOK'
+#!/bin/bash
+# ok-de managed hook: start the ok-de desktop from Slackware runlevel 4.
+export HOME="${HOME:-/root}"
+export USER="${USER:-$(id -un 2>/dev/null || echo root)}"
+exec /usr/lib/ok-de/bin/ok-de-start
+HOOK
+            fi
+            chmod 755 "$RC4LOCAL"
+        fi
+        echo "ok-de autostart enabled: runlevel 4 -> /etc/rc.d/rc.4.local"
+        ;;
+    disable)
+        if [ -f "$INITTAB" ]; then
+            sed -i 's/^id:4:initdefault:/id:3:initdefault:/' "$INITTAB"
+        fi
+        if [ -f "$RC4LOCAL" ] && grep -q "$MARKER" "$RC4LOCAL"; then
+            rm -f "$RC4LOCAL"
+        fi
+        echo "ok-de autostart disabled: runlevel 3 (text login)"
+        ;;
+    status)
+        grep -H '^id:[0-9]:initdefault:' "$INITTAB" 2>/dev/null || true
+        if [ -x "$RC4LOCAL" ]; then
+            echo "rc.4.local: present and executable ($RC4LOCAL)"
+        else
+            echo "rc.4.local: missing or not executable ($RC4LOCAL)"
+        fi
+        ;;
+    *)
+        usage
+        ;;
+esac

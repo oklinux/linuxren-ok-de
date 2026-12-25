@@ -60,8 +60,15 @@ executable('ok-de-screenshot', 'x11/screenshot.c',
   install: true,
   install_dir: get_option('bindir'))
 
-install_data('scripts/ok-de-shell-session',
+install_data(
+  'scripts/ok-de-shell-session',
+  'scripts/ok-de-start',
+  'scripts/ok-de-autostart',
   install_dir: get_option('bindir'),
+  install_mode: 'rwxr-xr-x')
+
+install_data('data/system/rc.4.local',
+  install_dir: get_option('datadir') / 'ok-de' / 'system',
   install_mode: 'rwxr-xr-x')
 
 install_subdir('ui', install_dir: get_option('datadir') / 'ok-de')

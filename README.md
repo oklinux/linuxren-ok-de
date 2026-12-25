@@ -39,6 +39,7 @@ ok-de 桌面环境：公共宿主和后端使用 C，桌面界面使用 HTML/CSS
 - `settings.set` 成功后广播 `settings.changed`：shell 即时调整任务栏高度/位置及桌面 surface 几何，桌面页同步更新图标起点、图标尺寸、显示状态、壁纸与主题提示，公共脚本同步切换 `data-theme`；设置写入前由 backend 按类型/范围校验，非法值返回 `INVALID_PARAMS`。
 - 壁纸 `wallpaper` 是已有图片的绝对路径（留空恢复内置经典蓝渐变壁纸），由桌面页以 `file://` URL 渲染，不经过 HTTP。主题 `theme` 支持 `redflag-classic`（红旗 4.1 经典蓝）与 `classic-blue`（经典蓝·简）。
 - 会话入口 `ok-de-start`（或直接运行 `ok-de-session`）最终通过 `ok-de-shell-session` 启动完整会话；`ok-de-session` 不依赖 Xfce/GTK/GLib。
+- 系统自启：`ok-de-autostart enable` 将 Slackware `/etc/inittab` 切到 runlevel 4 并安装 `/etc/rc.d/rc.4.local`（启动 `/usr/lib/ok-de/bin/ok-de-start`）；`ok-de-autostart disable` 恢复文本登录 runlevel 3；`status` 查看状态。Slackware 安装包 `packaging/slackware/doinst.sh` 默认执行 enable；`QtWebEngineProcess` 路径由 ok-de 会话脚本和 QtWebEngine 插件根据 Qt 安装路径、实际加载的 WebEngine 库目录及 lib/lib64 布局自动探测，不写死单一目录。
 
 ## 目录
 
@@ -54,6 +55,10 @@ engines/webkitgtk/        WebKitGTK 适配器 + CMake
 ui/                       面板、桌面、启动器、设置、文件、终端
 config/webengine.conf     引擎绑定配置示例
 scripts/ok-de-shell-session  会话启动脚本
+scripts/ok-de-start      启动 X/ok-de（交互或 rc.4.local 自启）
+scripts/ok-de-autostart  enable|disable|status 管理 runlevel 4 自启
+data/system/rc.4.local   Slackware rc.4.local 启动钩子
+packaging/slackware/doinst.sh  Slackware 安装后脚本
 meson.build               C 公共组件构建配置
 ```
 
