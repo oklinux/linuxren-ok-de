@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=打印机管理
+Name[en]=Printer Management
+Comment=管理 CUPS 打印机队列、默认打印机、添加/删除和打印任务
+Exec=ok-de-printer
+Icon=printer
+Terminal=false
+Categories=Settings;System;Printing;

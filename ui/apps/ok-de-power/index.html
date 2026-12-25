@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de 电源管理</title>
+<link rel="stylesheet" href="common/okde.css">
+<link rel="stylesheet" href="common/apps.css">
+<style>
+  .pm-content { flex: 1 1 auto; overflow: auto; padding: 10px 12px; background: #efeee9; }
+  .pm-card { max-width: 720px; margin: 0 auto 10px auto; background: #fbfaf6; border: 1px solid #b9b5aa; }
+  .pm-title { background: linear-gradient(#e8e6df, #d6d3cb); border-bottom: 1px solid #b9b5aa; padding: 5px 9px; font-weight: bold; color: #1f4f86; }
+  .pm-body { padding: 10px 12px; }
+  .pm-line { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+  .pm-line:last-child { margin-bottom: 0; }
+  .pm-label { color: #555; flex: 0 0 96px; }
+  .pm-value { color: #111; font-weight: bold; }
+  .pm-bat { margin-bottom: 8px; padding: 8px 10px; background: #fff; border: 1px solid #d5d1c7; }
+  .pm-bat:last-child { margin-bottom: 0; }
+  .pm-bar { height: 10px; background: #dedbd4; border: 1px solid #aaa69d; margin-top: 5px; }
+  .pm-bar > i { display: block; height: 100%; background: #3d8b48; }
+  .pm-bar.low > i { background: #c0392b; }
+  .pm-bar.charge > i { background: #2f6fb3; }
+  .pm-actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .pm-actions .app-btn { padding: 9px 8px; font-weight: bold; }
+  .pm-slider-row { display: flex; align-items: center; gap: 10px; }
+  .pm-slider-row input[type=range] { flex: 1 1 auto; min-width: 0; }
+  .pm-pct { width: 42px; text-align: right; font-weight: bold; color: #1f4f86; }
+  .pm-hint { font-size: 12px; color: #666; line-height: 1.55; margin-top: 6px; }
+  .pm-msg { min-height: 18px; font-size: 12px; margin-top: 4px; }
+  .pm-msg.ok { color: #286b32; }
+  .pm-msg.err { color: #a6261b; }
+  .pm-tag { display: inline-block; font-size: 11px; padding: 1px 5px; border-radius: 2px; background: #dce8f5; color: #24527f; margin-left: 4px; }
+  .modal-mask { position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: rgba(0,0,0,.35); display: none; align-items: center; justify-content: center; z-index: 999; }
+  .modal-mask.show { display: flex; }
+  .modal-box { width: 340px; background: #f8f7f2; border: 1px solid #8b887f; box-shadow: 0 4px 18px rgba(0,0,0,.35); }
+  .modal-title { background: linear-gradient(#3f80c4, #2b62a4); color: #fff; padding: 5px 9px; font-weight: bold; }
+  .modal-body { padding: 12px; font-size: 13px; line-height: 1.65; color: #222; }
+  .modal-actions { padding: 0 12px 10px 12px; display: flex; justify-content: flex-end; gap: 8px; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title">电源管理</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body" style="padding:0; gap:0;">
+    <div class="app-toolbar">
+      <button class="app-btn" id="btn-refresh">刷新</button>
+      <span class="app-hint" id="host-hint">正在读取电源状态...</span>
+      <span class="spacer"></span>
+      <span class="app-hint" id="poll-hint"></span>
+    </div>
+    <div class="pm-content">
+      <div class="pm-card">
+        <div class="pm-title">电池与供电</div>
+        <div class="pm-body">
+          <div class="pm-line"><span class="pm-label">交流电源</span><span class="pm-value" id="ac-state">读取中...</span></div>
+          <div id="battery-list"><div class="app-empty">正在检测电池...</div></div>
+        </div>
+      </div>
+      <div class="pm-card">
+        <div class="pm-title">屏幕亮度</div>
+        <div class="pm-body" id="brightness-body">
+          <div class="pm-line"><span class="pm-label">背光</span><span class="pm-value" id="backlight-name">未检测到背光设备</span></div>
+          <div class="pm-slider-row">
+            <input type="range" id="brightness-range" min="0" max="100" value="0" disabled>
+            <span class="pm-pct" id="brightness-pct">--</span>
+            <button class="app-btn" id="btn-apply-bright" disabled>应用</button>
+          </div>
+          <div class="pm-hint" id="brightness-hint">拖动滑块调整屏幕亮度；若系统权限受限，会提示写入失败。</div>
+        </div>
+      </div>
+      <div class="pm-card">
+        <div class="pm-title">CPU 性能模式</div>
+        <div class="pm-body">
+          <div class="pm-line">
+            <span class="pm-label">当前策略</span><span class="pm-value" id="gov-current">--</span>
+          </div>
+          <div class="pm-line">
+            <span class="pm-label">切换为</span>
+            <select class="app-select" id="gov-select" style="flex:1 1 auto; min-width: 160px;"></select>
+            <button class="app-btn" id="btn-apply-gov">应用</button>
+          </div>
+          <div class="pm-hint" id="gov-hint">节能模式适合低负载和延长续航；性能模式适合编译、视频播放等高负载场景。</div>
+        </div>
+      </div>
+      <div class="pm-card">
+        <div class="pm-title">会话与电源操作</div>
+        <div class="pm-body">
+          <div class="pm-actions">
+            <button class="app-btn" id="btn-lock">锁定屏幕</button>
+            <button class="app-btn" id="btn-suspend">挂起</button>
+            <button class="app-btn" id="btn-reboot">重启</button>
+            <button class="app-btn danger" id="btn-shutdown">关机</button>
+          </div>
+          <div class="pm-hint">挂起、重启和关机需要确认；执行前请保存正在编辑的文件。</div>
+          <div class="pm-msg" id="action-msg"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="modal-mask" id="modal-mask">
+  <div class="modal-box">
+    <div class="modal-title" id="modal-title">确认</div>
+    <div class="modal-body" id="modal-text"></div>
+    <div class="modal-actions">
+      <button class="app-btn" id="modal-cancel">取消</button>
+      <button class="app-btn primary" id="modal-ok">确定</button>
+    </div>
+  </div>
+</div>
+<script src="common/okde.js"></script>
+<script src="power.js"></script>
+</body>
+</html>

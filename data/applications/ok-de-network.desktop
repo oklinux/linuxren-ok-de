@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=网络管理
+Name[en]=Network Management
+Comment=查看网络接口与 IP，管理 NetworkManager 连接、Wi-Fi 扫描和连接
+Exec=ok-de-network
+Icon=network-wireless
+Terminal=false
+Categories=Settings;System;NetworkSettings;

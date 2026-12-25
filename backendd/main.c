@@ -4192,6 +4192,7 @@ static void live_shutdown(void)
 /* ------------------------------------------------------------------ */
 
 #include "wechat.c"
+#include "system_mgmt.c"
 
 static json_object *dispatch(const char *method, json_object *params,
                              char **err_code, char **err_msg)
@@ -4341,6 +4342,13 @@ static json_object *dispatch(const char *method, json_object *params,
     if (strcmp(method, "terminal.close") == 0) return terminal_close(params, err_code, err_msg);
 
     if (g_str_has_prefix(method, "session.")) return session_call(method, params, err_code, err_msg);
+    if (g_str_has_prefix(method, "power.") || g_str_has_prefix(method, "network.") ||
+        g_str_has_prefix(method, "printer.")) {
+        json_object *r = system_mgmt_call(method, params, err_code, err_msg);
+        if (!r && (!err_code || !*err_code))
+            set_error(err_code, err_msg, "UNKNOWN_METHOD", "unknown method");
+        return r;
+    }
 
     if (strcmp(method, "shell.requestOpen") == 0 ||
         strcmp(method, "shell.requestClose") == 0) {

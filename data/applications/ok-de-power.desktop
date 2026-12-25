@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=电源管理
+Name[en]=Power Management
+Comment=查看电池与电源状态、调节亮度和 CPU 性能模式，执行锁定、挂起、重启和关机
+Exec=ok-de-power
+Icon=system-shutdown
+Terminal=false
+Categories=Settings;System;HardwareSettings;

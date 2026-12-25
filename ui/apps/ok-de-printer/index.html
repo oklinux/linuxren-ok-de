@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ok-de 打印机管理</title>
+<link rel="stylesheet" href="common/okde.css">
+<link rel="stylesheet" href="common/apps.css">
+<style>
+  .pr-content { flex: 1 1 auto; overflow: auto; padding: 10px 12px; background: #efeee9; }
+  .pr-card { max-width: 820px; margin: 0 auto 10px auto; background: #fbfaf6; border: 1px solid #b9b5aa; }
+  .pr-title { background: linear-gradient(#e8e6df, #d6d3cb); border-bottom: 1px solid #b9b5aa; padding: 5px 9px; font-weight: bold; color: #1f4f86; display: flex; align-items: center; gap: 8px; }
+  .pr-title .spacer { flex: 1 1 auto; }
+  .pr-body { padding: 10px 12px; }
+  .pr-row { display: flex; align-items: center; gap: 8px; padding: 8px; border-bottom: 1px solid #e1ded5; flex-wrap: wrap; }
+  .pr-row:last-child { border-bottom: none; }
+  .pr-row:hover { background: #f1f5fa; }
+  .pr-name { font-weight: bold; color: #1f3d5e; font-size: 13px; }
+  .pr-meta { font-size: 12px; color: #666; word-break: break-all; }
+  .pr-tag { display: inline-block; font-size: 11px; padding: 1px 5px; border-radius: 2px; background: #dce8f5; color: #24527f; }
+  .pr-tag.default { background: #d7ecd9; color: #1f6a2c; }
+  .pr-tag.disabled { background: #f5e3c0; color: #7a4b00; }
+  .pr-actions { margin-left: auto; display: flex; gap: 5px; flex-wrap: wrap; }
+  .pr-line { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; flex-wrap: wrap; }
+  .pr-line > label { flex: 0 0 90px; color: #444; }
+  .pr-line .app-input, .pr-line .app-select { flex: 1 1 auto; min-width: 140px; }
+  .pr-hint { font-size: 12px; color: #666; line-height: 1.55; margin-top: 5px; }
+  .pr-msg { min-height: 18px; font-size: 12px; margin-top: 6px; }
+  .pr-msg.ok { color: #286b32; }
+  .pr-msg.err { color: #a6261b; }
+  .modal-mask { position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: rgba(0,0,0,.35); display: none; align-items: center; justify-content: center; z-index: 999; }
+  .modal-mask.show { display: flex; }
+  .modal-box { width: 340px; background: #f8f7f2; border: 1px solid #8b887f; box-shadow: 0 4px 18px rgba(0,0,0,.35); }
+  .modal-title { background: linear-gradient(#3f80c4, #2b62a4); color: #fff; padding: 5px 9px; font-weight: bold; }
+  .modal-body { padding: 12px; font-size: 13px; line-height: 1.65; color: #222; }
+  .modal-actions { padding: 0 12px 10px 12px; display: flex; justify-content: flex-end; gap: 8px; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="titlebar">
+    <span class="title">打印机管理</span>
+    <span class="win-btns"><button class="win-btn close" id="close-win" title="关闭">×</button></span>
+  </div>
+  <div class="window-body" style="padding:0; gap:0;">
+    <div class="app-toolbar">
+      <button class="app-btn" id="btn-refresh">刷新</button>
+      <span class="app-hint" id="cups-hint">正在检测 CUPS 服务...</span>
+      <span class="spacer"></span>
+      <span class="app-hint" id="poll-hint"></span>
+    </div>
+    <div class="pr-content">
+      <div class="pr-card">
+        <div class="pr-title">打印机队列 <span class="spacer"></span><span class="app-hint" id="printer-count"></span></div>
+        <div class="pr-body" id="printer-list"><div class="app-empty">正在读取打印机...</div></div>
+      </div>
+      <div class="pr-card">
+        <div class="pr-title">添加打印机 <span class="spacer"></span><span class="app-hint" id="add-hint"></span></div>
+        <div class="pr-body">
+          <div class="pr-line">
+            <label for="new-name">队列名称</label>
+            <input class="app-input" id="new-name" type="text" placeholder="例如：Office-Printer（字母、数字、_ - .）">
+          </div>
+          <div class="pr-line">
+            <label for="new-uri">设备地址</label>
+            <input class="app-input" id="new-uri" type="text" placeholder="例如：ipp://192.168.1.50/ipp/print 或 socket://192.168.1.50:9100">
+            <button class="app-btn" id="btn-discover">发现设备</button>
+          </div>
+          <div class="pr-line">
+            <label for="device-select">发现的设备</label>
+            <select class="app-select" id="device-select" disabled><option value="">点击“发现设备”查找网络/本地打印机</option></select>
+          </div>
+          <div class="pr-line">
+            <label for="new-model">驱动型号</label>
+            <input class="app-input" id="new-model" type="text" value="everywhere" placeholder="everywhere 表示 IPP Everywhere 驱动无关打印">
+          </div>
+          <div class="pr-line">
+            <label for="new-location">位置</label>
+            <input class="app-input" id="new-location" type="text" placeholder="例如：二楼办公室（可选）">
+          </div>
+          <div class="pr-line">
+            <label for="new-info">说明</label>
+            <input class="app-input" id="new-info" type="text" placeholder="例如：前台共享打印机（可选）">
+          </div>
+          <div class="pr-line">
+            <label></label>
+            <label style="flex:none"><input type="checkbox" id="new-default" checked> 设为默认打印机</label>
+            <span class="spacer" style="flex:1"></span>
+            <button class="app-btn primary" id="btn-add">添加打印机</button>
+          </div>
+          <div class="pr-hint">添加队列后会通过 CUPS 的 lpadmin 命令创建；若“发现设备”为空，可直接填写打印机地址。常见地址：<code>ipp://主机/ipp/print</code>、<code>socket://主机:9100</code>、<code>usb://...</code>。</div>
+          <div class="pr-msg" id="add-msg"></div>
+        </div>
+      </div>
+      <div class="pr-card">
+        <div class="pr-title">打印任务 <span class="spacer"></span><span class="app-hint" id="job-count"></span></div>
+        <div class="pr-body" id="job-list"><div class="app-empty">正在读取打印任务...</div></div>
+      </div>
+      <div class="pr-hint" style="max-width:820px;margin:0 auto;color:#a6261b" id="pr-msg"></div>
+    </div>
+  </div>
+</div>
+<div class="modal-mask" id="modal-mask">
+  <div class="modal-box">
+    <div class="modal-title" id="modal-title">确认</div>
+    <div class="modal-body" id="modal-text"></div>
+    <div class="modal-actions">
+      <button class="app-btn" id="modal-cancel">取消</button>
+      <button class="app-btn primary" id="modal-ok">确定</button>
+    </div>
+  </div>
+</div>
+<script src="common/okde.js"></script>
+<script src="printer.js"></script>
+</body>
+</html>
